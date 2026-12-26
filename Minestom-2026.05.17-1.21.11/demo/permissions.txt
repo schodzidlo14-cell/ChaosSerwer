@@ -1,0 +1,16 @@
+GROUP;default;;
+GPERM;default;server.warp;true
+GPERM;default;server.spawn;true
+GPERM;default;server.warps;true
+GROUP;admin;vip;&#FC3030A&#F32C25d&#EB281Bm&#E22310i&#D91F05n
+GPERM;admin;server.perm.admin;true
+GPERM;admin;*;true
+GPERM;admin;server.setspawn;true
+GPERM;admin;server.warp.instant;true
+GPERM;admin;server.holo.admin;true
+GPERM;admin;server.delwarp;true
+GPERM;admin;server.setwarp;true
+GPERM;admin;server.npc.admin;true
+GROUP;vip;default;
+USERGROUP;25348070-3527-3ee7-9050-66f778b76e9d;admin
+UPERM;25348070-3527-3ee7-9050-66f778b76e9d;*;true
