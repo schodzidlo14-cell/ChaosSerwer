@@ -1,8 +1,9 @@
 package net.minestom.demo;
 
 import net.kyori.adventure.bossbar.BossBar;
+import net.kyori.adventure.key.Key;
 import net.kyori.adventure.text.Component;
-import net.kyori.adventure.text.event.ClickEvent;
+import net.kyori.adventure.text.format.NamedTextColor;
 import net.kyori.adventure.text.format.TextColor;
 import net.kyori.adventure.text.format.TextDecoration;
 import net.kyori.adventure.title.Title;
@@ -17,14 +18,9 @@ import net.minestom.server.component.DataComponents;
 import net.minestom.server.coordinate.Point;
 import net.minestom.server.coordinate.Pos;
 import net.minestom.server.coordinate.Vec;
-import net.minestom.server.dialog.Dialog;
-import net.minestom.server.dialog.DialogActionButton;
-import net.minestom.server.dialog.DialogAfterAction;
-import net.minestom.server.dialog.DialogBody;
-import net.minestom.server.dialog.DialogMetadata;
-import net.minestom.server.entity.Entity;
 import net.minestom.server.entity.EntityCreature;
 import net.minestom.server.entity.EntityType;
+import net.minestom.server.entity.EquipmentSlot;
 import net.minestom.server.entity.GameMode;
 import net.minestom.server.entity.Player;
 import net.minestom.server.entity.attribute.Attribute;
@@ -38,6 +34,7 @@ import net.minestom.server.event.player.PlayerBlockBreakEvent;
 import net.minestom.server.event.player.PlayerBlockInteractEvent;
 import net.minestom.server.event.player.PlayerBlockPlaceEvent;
 import net.minestom.server.event.player.PlayerDisconnectEvent;
+import net.minestom.server.event.player.PlayerSpawnEvent;
 import net.minestom.server.instance.Instance;
 import net.minestom.server.instance.InstanceContainer;
 import net.minestom.server.instance.LightingChunk;
@@ -46,7 +43,6 @@ import net.minestom.server.inventory.Inventory;
 import net.minestom.server.inventory.InventoryType;
 import net.minestom.server.item.ItemStack;
 import net.minestom.server.item.Material;
-import net.minestom.server.item.component.CustomModelData;
 import net.minestom.server.network.player.ResolvableProfile;
 import net.minestom.server.timer.Task;
 import net.minestom.server.utils.time.TimeUnit;
@@ -63,7 +59,10 @@ import java.util.concurrent.ThreadLocalRandom;
 public final class MobArenaManager {
 
     private static final TextColor ACCENT_GOLD = TextColor.color(0xF59E0B);
+    private static final TextColor ACCENT_GREEN = TextColor.color(0x22C55E);
+    private static final TextColor ACCENT_RED = TextColor.color(0xEF4444);
     private static final TextColor TEXT_PRIMARY = TextColor.color(0xF8FAFC);
+    private static final TextColor TEXT_MUTED = TextColor.color(0x94A3B8);
 
     private static final int MAX_LIVES = 3;
     private static final int MAX_TEAM_SIZE = 5;
@@ -72,33 +71,76 @@ public final class MobArenaManager {
     private static final double VOID_Y_THRESHOLD = -60.0;
     private static final long LEAVE_CONFIRM_TIMEOUT_MS = 10_000L;
     private static final long MOB_ATTACK_COOLDOWN_MS = 1_150L;
+    private static final long RANGED_COOLDOWN_MS = 2_100L;
     private static final long POST_HIT_CHASE_DELAY_MS = 250L;
     private static final double MOB_MOVE_SPEED_BLOCKS_PER_SEC = 3.2;
     private static final double MOB_JUMP_SPEED_BLOCKS_PER_SEC = 6.5;
     private static final double MOB_GRAVITY_PER_TICK = 0.8;
     private static final double MOB_ATTR_SPEED = 0.20;
 
-    // Mapowanie na assets/minecraft/items/*.json -> mobarena:item/*
-    private static final float CMD_LEVEL_SKULL = 1001f;
-    private static final float CMD_LEVEL_BOSS = 1002f;
-    private static final float CMD_PLAY_BUTTON = 1003f;
-    private static final float CMD_SEARCH_LENS = 1004f;
+    private static final String MODEL_LEVEL_SKULL = "mobarena:level_skull";
+    private static final String MODEL_LEVEL_BOSS = "mobarena:level_boss";
+    private static final String MODEL_PLAY_BUTTON = "mobarena:play_button";
+    private static final String MODEL_SEARCH_LENS = "mobarena:search_lens";
 
-    private static final String GUI_LOBBY_TITLE = "MobArena — Lobby";
-    private static final String GUI_SELECT_LEVEL_TITLE = "MobArena — Wybierz poziom";
-    private static final String GUI_INVITE_TITLE = "MobArena — Dodaj członków";
-    private static final String GUI_EDIT_LEVEL_PREFIX = "Level ";
-    private static final String GUI_LEVEL_PREFIX = "Level ";
+    private static final Key HUD_FONT_KEY = Key.key("mobarena:hud");
+    private static final String COIN_HUD_GLYPH = "\uE001";
+    private static final String NEG_LEFT_HUD = "\uF010\uF011\uF012\uF013";
+    private static final String NEG_TO_COIN_SLOT = "\uF020";
 
-    private static final List<EntityType> SUPPORTED_MOBS = List.of(
-            EntityType.ZOMBIE,
-            EntityType.SKELETON,
-            EntityType.SPIDER,
-            EntityType.CREEPER,
-            EntityType.HUSK,
-            EntityType.STRAY
-    );
+    private static final String GUI_LOBBY_TITLE = "MobArena • Lobby";
+    private static final String GUI_SELECT_LEVEL_TITLE = "MobArena • Wybór poziomu";
+    private static final String GUI_INVITE_TITLE = "MobArena • Drużyna";
+    private static final String GUI_EDIT_LEVEL_PREFIX = "Edytor • Level ";
 
+    private static final int[] LOBBY_LEVEL_SLOTS = {2, 3, 4, 5, 6};
+    private static final int LOBBY_CENTER_LEVEL_SLOT = 4;
+    private static final int LOBBY_START_SLOT = 13;
+    private static final int LOBBY_LEADER_SLOT = 22;
+    private static final int[] LOBBY_MEMBER_SLOTS = {29, 33, 36, 44};
+
+    public enum MobPreset {
+        ZOMBIE("zombie", "Zombie", EntityType.ZOMBIE, Material.ZOMBIE_HEAD, 20.0, 3.0, Role.MELEE),
+        SKELETON_WARRIOR("skeleton_warrior", "Szkielet Wojownik", EntityType.SKELETON, Material.IRON_SWORD, 22.0, 4.5, Role.MELEE_SWORD),
+        SKELETON_ARCHER("skeleton_archer", "Szkielet Łucznik", EntityType.SKELETON, Material.BOW, 18.0, 4.0, Role.RANGED_BOW),
+        PHANTOM_SPECTER("phantom", "Widmo", EntityType.PHANTOM, Material.PHANTOM_MEMBRANE, 24.0, 5.0, Role.FLYING_SWOOP),
+        SPIDER("spider", "Pająk", EntityType.SPIDER, Material.SPIDER_EYE, 18.0, 3.5, Role.MELEE),
+        CREEPER("creeper", "Creeper", EntityType.CREEPER, Material.CREEPER_HEAD, 20.0, 7.0, Role.MELEE),
+        HUSK("husk", "Husk", EntityType.HUSK, Material.SAND, 24.0, 3.8, Role.MELEE),
+        STRAY("stray", "Stray Łucznik", EntityType.STRAY, Material.TIPPED_ARROW, 20.0, 4.2, Role.RANGED_BOW),
+        WITHER_BOSS("wither_skeleton", "Wither Widmo", EntityType.WITHER_SKELETON, Material.WITHER_SKELETON_SKULL, 60.0, 7.5, Role.MELEE_SWORD);
+
+        enum Role { MELEE, MELEE_SWORD, RANGED_BOW, FLYING_SWOOP }
+
+        final String id;
+        final String label;
+        final EntityType entityType;
+        final Material icon;
+        final double baseHp;
+        final double baseDamage;
+        final Role role;
+
+        MobPreset(String id, String label, EntityType entityType, Material icon, double baseHp, double baseDamage, Role role) {
+            this.id = id;
+            this.label = label;
+            this.entityType = entityType;
+            this.icon = icon;
+            this.baseHp = baseHp;
+            this.baseDamage = baseDamage;
+            this.role = role;
+        }
+
+        static MobPreset fromKey(String raw) {
+            if (raw == null) return null;
+            String clean = raw.trim().toLowerCase(Locale.ROOT).replace("minecraft:", "");
+            for (MobPreset p : values()) {
+                if (p.id.equals(clean) || p.entityType.key().value().equals(clean)) return p;
+            }
+            return null;
+        }
+    }
+
+    private record MobEntry(MobPreset preset, int count, int mobLevel) {}
     private record Selection(Instance instance, Point pos1, Point pos2) {}
 
     private static final class Party {
@@ -114,13 +156,27 @@ public final class MobArenaManager {
         }
     }
 
+    private static final class SpawnedMob {
+        final EntityCreature entity;
+        final MobPreset preset;
+        final int mobLevel;
+        final double damage;
+
+        SpawnedMob(EntityCreature entity, MobPreset preset, int mobLevel, double damage) {
+            this.entity = entity;
+            this.preset = preset;
+            this.mobLevel = mobLevel;
+            this.damage = damage;
+        }
+    }
+
     private static final class ActiveArena {
         final InstanceContainer instance;
         final String schematicName;
         final boolean editMode;
         final Pos arenaCenter;
         final List<Pos> floorSpawns;
-        final List<EntityCreature> mobs = Collections.synchronizedList(new ArrayList<>());
+        final List<SpawnedMob> mobs = Collections.synchronizedList(new ArrayList<>());
         final Map<UUID, Long> lastAttackMs = new ConcurrentHashMap<>();
         final Map<UUID, Long> resumeChaseAfterMs = new ConcurrentHashMap<>();
         final BossBar bossBar;
@@ -131,6 +187,7 @@ public final class MobArenaManager {
         int totalWaves;
         int currentWave = 0;
         int lives = MAX_LIVES;
+        long coins = 0L;
         boolean waveInProgress = false;
         boolean waveSpawning = false;
         boolean levelCompleted = false;
@@ -160,14 +217,24 @@ public final class MobArenaManager {
         }
     }
 
+    private static final class WaveConfig {
+        final Map<String, MobEntry> mobs = new LinkedHashMap<>();
+    }
+
     private static final class LevelConfig {
         final int level;
         boolean bossLevel = false;
         int wavesCount = 3;
-        final Map<EntityType, Integer> mobs = new ConcurrentHashMap<>();
+        final Map<Integer, WaveConfig> waves = new ConcurrentSkipListMap<>();
 
         LevelConfig(int level) {
             this.level = level;
+        }
+
+        WaveConfig wave(int waveNumber) {
+            int w = Math.max(1, waveNumber);
+            if (w > wavesCount) wavesCount = w;
+            return waves.computeIfAbsent(w, k -> new WaveConfig());
         }
     }
 
@@ -178,7 +245,7 @@ public final class MobArenaManager {
         EDIT_LEVEL
     }
 
-    private record GuiSession(GuiMode mode, int level) {}
+    private record GuiSession(GuiMode mode, int level, int wave) {}
 
     private final Path schematicsDir;
     private final Path levelsFile;
@@ -192,6 +259,8 @@ public final class MobArenaManager {
     private final Map<UUID, Integer> unlockedLevels = new ConcurrentHashMap<>();
     private final Map<UUID, Integer> carouselOffsets = new ConcurrentHashMap<>();
     private final Map<UUID, Long> leaveConfirmations = new ConcurrentHashMap<>();
+    private final Map<UUID, Long> totalCoins = new ConcurrentHashMap<>();
+    private final Map<UUID, BossBar> persistentCoinBars = new ConcurrentHashMap<>();
     private final Set<UUID> protectedArenaInstances = ConcurrentHashMap.newKeySet();
     private final Map<Integer, LevelConfig> levels = new ConcurrentSkipListMap<>();
     private final Map<UUID, GuiSession> openGuis = new ConcurrentHashMap<>();
@@ -215,27 +284,89 @@ public final class MobArenaManager {
         startAiLoop();
     }
 
+    public static String formatCompactCoins(long amount) {
+        if (amount < 0) {
+            return "-" + formatCompactCoins(Math.abs(amount));
+        }
+        if (amount < 1_000L) {
+            return Long.toString(amount);
+        }
+        if (amount < 10_000L) {
+            return formatTruncatedUnit(amount, 1_000L, "k");
+        }
+        if (amount < 1_000_000L) {
+            return (amount / 1_000L) + "k";
+        }
+        if (amount < 10_000_000L) {
+            return formatTruncatedUnit(amount, 1_000_000L, "m");
+        }
+        return (amount / 1_000_000L) + "m";
+    }
+
+    private static String formatTruncatedUnit(long amount, long unit, String suffix) {
+        long whole = amount / unit;
+        long tenth = (amount % unit) / (unit / 10L);
+        if (tenth == 0L) {
+            return whole + suffix;
+        }
+        return whole + "," + tenth + suffix;
+    }
+
+    private static Component buildCoinHudComponent(long coins) {
+        return Component.text(NEG_LEFT_HUD, NamedTextColor.WHITE).font(HUD_FONT_KEY)
+                .append(Component.text(COIN_HUD_GLYPH, NamedTextColor.WHITE).font(HUD_FONT_KEY))
+                .append(Component.text(NEG_TO_COIN_SLOT, NamedTextColor.WHITE).font(HUD_FONT_KEY))
+                .append(Component.text(formatCompactCoins(coins), NamedTextColor.WHITE, TextDecoration.BOLD));
+    }
+
+    public void registerPlayerHud(Player player) {
+        long balance = totalCoins.getOrDefault(player.getUuid(), 0L);
+        BossBar bar = persistentCoinBars.computeIfAbsent(player.getUuid(), id ->
+                BossBar.bossBar(buildCoinHudComponent(balance), 1.0f, BossBar.Color.BLUE, BossBar.Overlay.NOTCHED_6));
+        bar.name(buildCoinHudComponent(balance));
+        bar.progress(1.0f);
+        player.showBossBar(bar);
+    }
+
+    private void syncPersistentCoinHud(Player player) {
+        registerPlayerHud(player);
+    }
+
+    private void grantArenaCoins(Player player, ActiveArena active, long amount, String reason) {
+        if (amount <= 0L) return;
+        active.coins += amount;
+        long bank = totalCoins.merge(player.getUuid(), amount, Long::sum);
+        syncPersistentCoinHud(player);
+        player.sendActionBar(Component.text("+" + formatCompactCoins(amount) + " coinów (" + reason + ") • Razem: " + formatCompactCoins(bank), NamedTextColor.WHITE));
+    }
+
     private void initDefaultLevels() {
         LevelConfig l1 = new LevelConfig(1);
-        l1.wavesCount = 3;
-        l1.mobs.put(EntityType.ZOMBIE, 3);
+        l1.wavesCount = 2;
+        l1.wave(1).mobs.put(MobPreset.HUSK.id, new MobEntry(MobPreset.HUSK, 3, 1));
+        l1.wave(1).mobs.put(MobPreset.ZOMBIE.id, new MobEntry(MobPreset.ZOMBIE, 3, 1));
+        l1.wave(2).mobs.put(MobPreset.HUSK.id, new MobEntry(MobPreset.HUSK, 2, 2));
+        l1.wave(2).mobs.put(MobPreset.SKELETON_ARCHER.id, new MobEntry(MobPreset.SKELETON_ARCHER, 3, 2));
         levels.put(1, l1);
 
         LevelConfig l2 = new LevelConfig(2);
-        l2.wavesCount = 4;
-        l2.mobs.put(EntityType.ZOMBIE, 4);
-        l2.mobs.put(EntityType.SKELETON, 2);
+        l2.wavesCount = 3;
+        l2.wave(1).mobs.put(MobPreset.SKELETON_WARRIOR.id, new MobEntry(MobPreset.SKELETON_WARRIOR, 3, 2));
+        l2.wave(2).mobs.put(MobPreset.SKELETON_ARCHER.id, new MobEntry(MobPreset.SKELETON_ARCHER, 3, 2));
+        l2.wave(3).mobs.put(MobPreset.PHANTOM_SPECTER.id, new MobEntry(MobPreset.PHANTOM_SPECTER, 2, 2));
         levels.put(2, l2);
 
         LevelConfig b3 = new LevelConfig(3);
         b3.bossLevel = true;
-        b3.wavesCount = 3;
-        b3.mobs.put(EntityType.SKELETON, 4);
-        b3.mobs.put(EntityType.CREEPER, 2);
+        b3.wavesCount = 2;
+        b3.wave(1).mobs.put(MobPreset.SKELETON_WARRIOR.id, new MobEntry(MobPreset.SKELETON_WARRIOR, 4, 3));
+        b3.wave(2).mobs.put(MobPreset.WITHER_BOSS.id, new MobEntry(MobPreset.WITHER_BOSS, 1, 3));
         levels.put(3, b3);
     }
 
     public void registerListeners(GlobalEventHandler events) {
+        events.addListener(PlayerSpawnEvent.class, event -> registerPlayerHud(event.getPlayer()));
+
         events.addListener(PlayerBlockBreakEvent.class, event -> {
             Player player = event.getPlayer();
             if (isWand(player.getItemInMainHand())) {
@@ -245,13 +376,11 @@ public final class MobArenaManager {
                 Point pos2 = (prev != null && prev.instance() == player.getInstance()) ? prev.pos2() : null;
                 selections.put(player.getUuid(), new Selection(player.getInstance(), pt, pos2));
                 player.sendMessage(Component.text("• ", ACCENT_GOLD)
-                        .append(Component.text("Ustawiono POS1: ", TEXT_PRIMARY))
+                        .append(Component.text("POS1: ", TEXT_PRIMARY))
                         .append(Component.text(pt.blockX() + ", " + pt.blockY() + ", " + pt.blockZ(), ACCENT_GOLD)));
                 return;
             }
-            if (isProtectedArenaInstance(event.getInstance())) {
-                event.setCancelled(true);
-            }
+            if (isProtectedArenaInstance(event.getInstance())) event.setCancelled(true);
         });
 
         events.addListener(PlayerBlockInteractEvent.class, event -> {
@@ -263,15 +392,13 @@ public final class MobArenaManager {
                 Point pos1 = (prev != null && prev.instance() == player.getInstance()) ? prev.pos1() : null;
                 selections.put(player.getUuid(), new Selection(player.getInstance(), pos1, pt));
                 player.sendMessage(Component.text("• ", ACCENT_GOLD)
-                        .append(Component.text("Ustawiono POS2: ", TEXT_PRIMARY))
+                        .append(Component.text("POS2: ", TEXT_PRIMARY))
                         .append(Component.text(pt.blockX() + ", " + pt.blockY() + ", " + pt.blockZ(), ACCENT_GOLD)));
             }
         });
 
         events.addListener(PlayerBlockPlaceEvent.class, event -> {
-            if (isProtectedArenaInstance(event.getInstance())) {
-                event.setCancelled(true);
-            }
+            if (isProtectedArenaInstance(event.getInstance())) event.setCancelled(true);
         });
 
         events.addListener(EntityDamageEvent.class, event -> {
@@ -284,7 +411,6 @@ public final class MobArenaManager {
                 event.setCancelled(true);
                 return;
             }
-
             if (player.getHealth() - event.getDamage().getAmount() <= 0.0f) {
                 event.setCancelled(true);
                 handlePlayerArenaDeath(player, active);
@@ -292,25 +418,24 @@ public final class MobArenaManager {
         });
 
         events.addListener(InventoryPreClickEvent.class, event -> {
-            if (openGuis.containsKey(event.getPlayer().getUuid())) {
-                event.setCancelled(true);
-            }
-        });
-
-        events.addListener(InventoryClickEvent.class, event -> {
             Player player = event.getPlayer();
             GuiSession session = openGuis.get(player.getUuid());
             if (session == null) return;
 
+            event.setCancelled(true);
             int slot = event.getSlot();
-            if (slot < 0) return;
+            if (slot < 0 || slot >= 54) return;
 
             switch (session.mode()) {
                 case LOBBY -> handleLobbyClick(player, slot);
                 case SELECT_LEVEL -> handleSelectLevelClick(player, slot);
                 case INVITE_PLAYERS -> handleInviteClick(player, slot);
-                case EDIT_LEVEL -> handleEditLevelGuiClick(player, session.level(), slot);
+                case EDIT_LEVEL -> handleEditLevelGuiClick(player, session.level(), session.wave(), slot);
             }
+        });
+
+        events.addListener(InventoryClickEvent.class, event -> {
+            // Blokada wyjmowania realizowana w InventoryPreClickEvent
         });
 
         events.addListener(InventoryCloseEvent.class, event -> openGuis.remove(event.getPlayer().getUuid()));
@@ -320,6 +445,7 @@ public final class MobArenaManager {
             leaveConfirmations.remove(uuid);
             pendingInvites.remove(uuid);
             openGuis.remove(uuid);
+            persistentCoinBars.remove(uuid);
             removeFromParty(uuid);
             cleanupArena(uuid, event.getPlayer());
         });
@@ -331,7 +457,6 @@ public final class MobArenaManager {
 
     public void registerCommand() {
         var subArg = ArgumentType.String("sub").setSuggestionCallback((sender, ctx, suggestion) -> {
-            suggestion.addEntry(new SuggestionEntry("dialog"));
             suggestion.addEntry(new SuggestionEntry("wyjdz"));
             suggestion.addEntry(new SuggestionEntry("gui"));
             suggestion.addEntry(new SuggestionEntry("schemat"));
@@ -341,216 +466,199 @@ public final class MobArenaManager {
         var actionArg = ArgumentType.String("action").setSuggestionCallback((sender, ctx, suggestion) -> {
             String sub = ctx.getRaw("sub");
             if ("schemat".equalsIgnoreCase(sub)) {
-                suggestion.addEntry(new SuggestionEntry("wand"));
-                suggestion.addEntry(new SuggestionEntry("create"));
-                suggestion.addEntry(new SuggestionEntry("edit"));
-                suggestion.addEntry(new SuggestionEntry("save"));
-                suggestion.addEntry(new SuggestionEntry("list"));
+                List.of("wand", "create", "edit", "save", "list").forEach(s -> suggestion.addEntry(new SuggestionEntry(s)));
             } else if ("level".equalsIgnoreCase(sub)) {
-                suggestion.addEntry(new SuggestionEntry("gui"));
-                suggestion.addEntry(new SuggestionEntry("boss"));
-                suggestion.addEntry(new SuggestionEntry("waves"));
-                suggestion.addEntry(new SuggestionEntry("add"));
-                suggestion.addEntry(new SuggestionEntry("set"));
-                suggestion.addEntry(new SuggestionEntry("remove"));
-                suggestion.addEntry(new SuggestionEntry("list"));
+                List.of("gui", "boss", "waves", "set", "remove", "list").forEach(s -> suggestion.addEntry(new SuggestionEntry(s)));
             }
         });
 
         var nameArg = ArgumentType.String("name").setSuggestionCallback((sender, ctx, suggestion) -> {
             String sub = ctx.getRaw("sub");
-            if ("schemat".equalsIgnoreCase(sub)) {
+            if ("level".equalsIgnoreCase(sub)) {
+                for (Integer lvl : levels.keySet()) {
+                    suggestion.addEntry(new SuggestionEntry(String.valueOf(lvl), Component.text("Level " + lvl)));
+                }
+            } else if ("schemat".equalsIgnoreCase(sub)) {
                 for (String s : listSchematics()) {
                     suggestion.addEntry(new SuggestionEntry(s));
-                }
-            } else if ("level".equalsIgnoreCase(sub)) {
-                for (Integer lvl : levels.keySet()) {
-                    suggestion.addEntry(new SuggestionEntry(String.valueOf(lvl)));
                 }
             }
         });
 
         var mobArg = ArgumentType.String("mob").setSuggestionCallback((sender, ctx, suggestion) -> {
-            for (EntityType type : SUPPORTED_MOBS) {
-                suggestion.addEntry(new SuggestionEntry(type.key().value()));
-            }
-        });
-
-        var countArg = ArgumentType.Integer("count");
-
-        Command cmd = new Command("mobarena", "ma");
-        cmd.setDefaultExecutor((sender, ctx) -> {
-            if (!(sender instanceof Player player)) return;
-            openLobbyGui(player);
-        });
-
-        cmd.addSyntax((sender, ctx) -> {
-            if (!(sender instanceof Player player)) return;
-            String sub = ctx.get(subArg).toLowerCase(Locale.ROOT);
-            switch (sub) {
-                case "dialog" -> sendLobbyDialogNotice(player);
-                case "wyjdz" -> handleLeaveCommand(player);
-                case "gui" -> openLobbyGui(player);
-                default -> openLobbyGui(player);
-            }
-        }, subArg);
-
-        cmd.addSyntax((sender, ctx) -> {
-            if (!(sender instanceof Player player)) return;
-            String sub = ctx.get(subArg).toLowerCase(Locale.ROOT);
-            String second = ctx.get(actionArg);
-
-            if ("level".equals(sub)) {
-                if (!checkAdmin(player)) return;
-                if ("gui".equalsIgnoreCase(second)) {
-                    openEditLevelGui(player, 1);
-                } else if ("list".equalsIgnoreCase(second)) {
-                    sendLevelsList(player);
-                } else {
-                    player.sendMessage(Component.text("Użycie: /mobarena level <gui|boss|waves|add|set|remove|list>", ACCENT_GOLD));
+            String action = ctx.getRaw("action");
+            if ("waves".equalsIgnoreCase(action) || "gui".equalsIgnoreCase(action)) {
+                for (int w : List.of(1, 2, 3, 4, 5, 6, 8)) {
+                    suggestion.addEntry(new SuggestionEntry(String.valueOf(w), Component.text("Fala " + w)));
                 }
                 return;
             }
-            if ("schemat".equals(sub)) {
-                if (!checkAdmin(player)) return;
-                switch (second.toLowerCase(Locale.ROOT)) {
-                    case "wand" -> {
-                        ItemStack wand = ItemStack.builder(Material.BLAZE_ROD)
-                                .customName(Component.text("Różdżka MobAreny", ACCENT_GOLD, TextDecoration.BOLD))
-                                .lore(List.of(
-                                        Component.text("LPM: Ustaw POS1", TEXT_PRIMARY),
-                                        Component.text("PPM: Ustaw POS2", TEXT_PRIMARY)
-                                ))
-                                .build();
-                        player.getInventory().addItemStack(wand);
-                        player.sendMessage(Component.text("• ", ACCENT_GOLD)
-                                .append(Component.text("Otrzymałeś różdżkę zaznaczania areny.", TEXT_PRIMARY)));
-                    }
-                    case "save" -> saveEditedArena(player);
-                    case "list" -> {
-                        List<String> list = listSchematics();
-                        player.sendMessage(Component.text("• ", ACCENT_GOLD)
-                                .append(Component.text("Schematy: ", TEXT_PRIMARY))
-                                .append(Component.text(list.isEmpty() ? "brak" : String.join(", ", list), ACCENT_GOLD)));
-                    }
-                    default -> player.sendMessage(Component.text("Użycie: /mobarena schemat <wand|create|edit|save|list>", ACCENT_GOLD));
+            for (MobPreset p : MobPreset.values()) {
+                suggestion.addEntry(new SuggestionEntry(p.id, Component.text(p.label)));
+            }
+        });
+
+        var countArg = ArgumentType.Integer("count").setSuggestionCallback((sender, ctx, suggestion) -> {
+            for (int c : List.of(0, 1, 2, 3, 4, 5, 8)) {
+                suggestion.addEntry(new SuggestionEntry(String.valueOf(c)));
+            }
+        });
+
+        var mobLevelArg = ArgumentType.Integer("mobLevel").setSuggestionCallback((sender, ctx, suggestion) -> {
+            for (int l = 1; l <= 5; l++) {
+                suggestion.addEntry(new SuggestionEntry(String.valueOf(l), Component.text("Mob Lvl " + l)));
+            }
+        });
+
+        var waveArg = ArgumentType.Integer("wave").setSuggestionCallback((sender, ctx, suggestion) -> {
+            for (int w = 1; w <= 6; w++) {
+                suggestion.addEntry(new SuggestionEntry(String.valueOf(w), Component.text("Fala " + w)));
+            }
+        });
+
+        Command cmd = new Command("mobarena", "ma");
+        cmd.setDefaultExecutor((sender, ctx) -> {
+            if (sender instanceof Player p) openLobbyGui(p);
+        });
+
+        cmd.addSyntax((sender, ctx) -> {
+            if (!(sender instanceof Player p)) return;
+            if ("wyjdz".equalsIgnoreCase(ctx.get(subArg))) handleLeaveCommand(p);
+            else openLobbyGui(p);
+        }, subArg);
+
+        cmd.addSyntax((sender, ctx) -> {
+            if (!(sender instanceof Player p)) return;
+            String sub = ctx.get(subArg).toLowerCase(Locale.ROOT);
+            String action = ctx.get(actionArg).toLowerCase(Locale.ROOT);
+            if ("level".equals(sub) && checkAdmin(p)) {
+                if ("gui".equals(action)) openEditLevelGui(p, 1, 1);
+                else if ("list".equals(action)) sendLevelsList(p);
+            } else if ("schemat".equals(sub) && checkAdmin(p)) {
+                switch (action) {
+                    case "wand" -> p.getInventory().addItemStack(ItemStack.builder(Material.BLAZE_ROD)
+                            .customName(Component.text("Różdżka MobAreny", ACCENT_GOLD, TextDecoration.BOLD)).build());
+                    case "save" -> saveEditedArena(p);
+                    case "list" -> p.sendMessage(Component.text("Schematy: " + String.join(", ", listSchematics()), ACCENT_GOLD));
+                    default -> {}
                 }
             }
         }, subArg, actionArg);
 
         cmd.addSyntax((sender, ctx) -> {
-            if (!(sender instanceof Player player)) return;
+            if (!(sender instanceof Player p)) return;
             String sub = ctx.get(subArg).toLowerCase(Locale.ROOT);
             String action = ctx.get(actionArg).toLowerCase(Locale.ROOT);
             String third = ctx.get(nameArg);
-
-            if ("schemat".equals(sub) && checkAdmin(player)) {
-                if ("create".equals(action)) {
-                    createSchematicFromSelection(player, third);
-                } else if ("edit".equals(action)) {
-                    startArena(player, third, 1, true);
-                }
-            } else if ("level".equals(sub) && checkAdmin(player)) {
-                int lvl = parseLevel(player, third);
+            if ("schemat".equals(sub) && checkAdmin(p)) {
+                if ("create".equals(action)) createSchematicFromSelection(p, third);
+                else if ("edit".equals(action)) startArena(p, third, 1, true);
+            } else if ("level".equals(sub) && checkAdmin(p)) {
+                int lvl = parseLevel(p, third);
                 if (lvl <= 0) return;
-                if ("gui".equals(action)) {
-                    openEditLevelGui(player, lvl);
-                } else if ("boss".equals(action)) {
+                if ("gui".equals(action)) openEditLevelGui(p, lvl, 1);
+                else if ("boss".equals(action)) {
                     LevelConfig cfg = levels.computeIfAbsent(lvl, LevelConfig::new);
                     cfg.bossLevel = !cfg.bossLevel;
                     saveLevels();
-                    player.sendMessage(Component.text("• ", ACCENT_GOLD)
-                            .append(Component.text("Level " + lvl + " jest teraz: " + (cfg.bossLevel ? "BOSS LEVEL" : "ZWYKŁY LEVEL"), TEXT_PRIMARY)));
+                    p.sendMessage(Component.text("Level " + lvl + " -> " + (cfg.bossLevel ? "BOSS" : "ZWYKŁY"), ACCENT_GOLD));
                 }
             }
         }, subArg, actionArg, nameArg);
 
         cmd.addSyntax((sender, ctx) -> {
-            if (!(sender instanceof Player player)) return;
-            String sub = ctx.get(subArg).toLowerCase(Locale.ROOT);
+            if (!(sender instanceof Player p) || !checkAdmin(p)) return;
+            if (!"level".equalsIgnoreCase(ctx.get(subArg))) return;
             String action = ctx.get(actionArg).toLowerCase(Locale.ROOT);
-            if (!"level".equals(sub) || !"waves".equals(action) || !checkAdmin(player)) return;
-
-            int lvl = parseLevel(player, ctx.get(nameArg));
-            if (lvl < 0) return;
-            int waves = Math.max(1, Math.min(20, Integer.parseInt(ctx.get(mobArg))));
+            int lvl = parseLevel(p, ctx.get(nameArg));
+            if (lvl <= 0) return;
             LevelConfig cfg = levels.computeIfAbsent(lvl, LevelConfig::new);
-            cfg.wavesCount = waves;
-            saveLevels();
-            player.sendMessage(Component.text("• ", ACCENT_GOLD)
-                    .append(Component.text("Level " + lvl + " ma teraz " + waves + " fal.", TEXT_PRIMARY)));
-        }, subArg, actionArg, nameArg, mobArg);
-
-        cmd.addSyntax((sender, ctx) -> {
-            if (!(sender instanceof Player player)) return;
-            String sub = ctx.get(subArg).toLowerCase(Locale.ROOT);
-            String action = ctx.get(actionArg).toLowerCase(Locale.ROOT);
-            if (!"level".equals(sub) || !"remove".equals(action) || !checkAdmin(player)) return;
-
-            int lvl = parseLevel(player, ctx.get(nameArg));
-            if (lvl < 0) return;
-            EntityType mob = parseMob(player, ctx.get(mobArg));
-            if (mob == null) return;
-
-            LevelConfig cfg = levels.get(lvl);
-            if (cfg != null) {
-                cfg.mobs.remove(mob);
+            if ("gui".equals(action)) {
+                int wave = Math.max(1, Integer.parseInt(ctx.get(mobArg)));
+                openEditLevelGui(p, lvl, wave);
+            } else if ("waves".equals(action)) {
+                cfg.wavesCount = Math.max(1, Math.min(20, Integer.parseInt(ctx.get(mobArg))));
+                for (int w = 1; w <= cfg.wavesCount; w++) cfg.wave(w);
                 saveLevels();
-                player.sendMessage(Component.text("• ", ACCENT_GOLD)
-                        .append(Component.text("Usunięto " + mob.key().value() + " z levelu " + lvl + ".", TEXT_PRIMARY)));
+                p.sendMessage(Component.text("Fale dla levelu " + lvl + ": " + cfg.wavesCount, ACCENT_GOLD));
+            } else if ("remove".equals(action)) {
+                MobPreset preset = MobPreset.fromKey(ctx.get(mobArg));
+                if (preset != null) {
+                    for (WaveConfig wc : cfg.waves.values()) wc.mobs.remove(preset.id);
+                    saveLevels();
+                    p.sendMessage(Component.text("Usunięto " + preset.label + " ze wszystkich fal levelu " + lvl, ACCENT_GOLD));
+                }
             }
         }, subArg, actionArg, nameArg, mobArg);
 
         cmd.addSyntax((sender, ctx) -> {
-            if (!(sender instanceof Player player)) return;
-            String sub = ctx.get(subArg).toLowerCase(Locale.ROOT);
-            String action = ctx.get(actionArg).toLowerCase(Locale.ROOT);
-            if (!"level".equals(sub) || !checkAdmin(player)) return;
-
-            int lvl = parseLevel(player, ctx.get(nameArg));
-            if (lvl < 0) return;
-            EntityType mob = parseMob(player, ctx.get(mobArg));
-            if (mob == null) return;
+            if (!(sender instanceof Player p) || !checkAdmin(p)) return;
+            if (!"level".equalsIgnoreCase(ctx.get(subArg)) || !"set".equalsIgnoreCase(ctx.get(actionArg))) return;
+            int lvl = parseLevel(p, ctx.get(nameArg));
+            MobPreset preset = MobPreset.fromKey(ctx.get(mobArg));
+            if (lvl <= 0 || preset == null) return;
             int count = Math.max(0, ctx.get(countArg));
-
             LevelConfig cfg = levels.computeIfAbsent(lvl, LevelConfig::new);
-            if (count == 0) {
-                cfg.mobs.remove(mob);
-            } else if ("add".equals(action)) {
-                cfg.mobs.merge(mob, count, Integer::sum);
-            } else if ("set".equals(action)) {
-                cfg.mobs.put(mob, count);
-            } else {
-                player.sendMessage(Component.text("Użyj add lub set.", ACCENT_GOLD));
-                return;
-            }
+            WaveConfig wc = cfg.wave(1);
+            if (count == 0) wc.mobs.remove(preset.id);
+            else wc.mobs.put(preset.id, new MobEntry(preset, count, 1));
             saveLevels();
-            player.sendMessage(Component.text("• ", ACCENT_GOLD)
-                    .append(Component.text("Level " + lvl + " -> " + mob.key().value() + " x" + cfg.mobs.getOrDefault(mob, 0), TEXT_PRIMARY)));
+            p.sendMessage(Component.text("Level " + lvl + " Fala 1: " + preset.label + " x" + count + " (lvl 1)", ACCENT_GOLD));
         }, subArg, actionArg, nameArg, mobArg, countArg);
+
+        cmd.addSyntax((sender, ctx) -> {
+            if (!(sender instanceof Player p) || !checkAdmin(p)) return;
+            if (!"level".equalsIgnoreCase(ctx.get(subArg)) || !"set".equalsIgnoreCase(ctx.get(actionArg))) return;
+            int lvl = parseLevel(p, ctx.get(nameArg));
+            MobPreset preset = MobPreset.fromKey(ctx.get(mobArg));
+            if (lvl <= 0 || preset == null) return;
+            int count = Math.max(0, ctx.get(countArg));
+            int mobLvl = Math.max(1, Math.min(20, ctx.get(mobLevelArg)));
+            LevelConfig cfg = levels.computeIfAbsent(lvl, LevelConfig::new);
+            WaveConfig wc = cfg.wave(1);
+            if (count == 0) wc.mobs.remove(preset.id);
+            else wc.mobs.put(preset.id, new MobEntry(preset, count, mobLvl));
+            saveLevels();
+            p.sendMessage(Component.text("Level " + lvl + " Fala 1: " + preset.label + " x" + count + " [Mob Lvl " + mobLvl + "]", ACCENT_GOLD));
+        }, subArg, actionArg, nameArg, mobArg, countArg, mobLevelArg);
+
+        cmd.addSyntax((sender, ctx) -> {
+            if (!(sender instanceof Player p) || !checkAdmin(p)) return;
+            if (!"level".equalsIgnoreCase(ctx.get(subArg)) || !"set".equalsIgnoreCase(ctx.get(actionArg))) return;
+            int lvl = parseLevel(p, ctx.get(nameArg));
+            MobPreset preset = MobPreset.fromKey(ctx.get(mobArg));
+            if (lvl <= 0 || preset == null) return;
+            int count = Math.max(0, ctx.get(countArg));
+            int mobLvl = Math.max(1, Math.min(20, ctx.get(mobLevelArg)));
+            int wave = Math.max(1, Math.min(20, ctx.get(waveArg)));
+            LevelConfig cfg = levels.computeIfAbsent(lvl, LevelConfig::new);
+            WaveConfig wc = cfg.wave(wave);
+            if (count == 0) wc.mobs.remove(preset.id);
+            else wc.mobs.put(preset.id, new MobEntry(preset, count, mobLvl));
+            saveLevels();
+            p.sendMessage(Component.text("Level " + lvl + " Fala " + wave + ": " + preset.label + " x" + count + " [Mob Lvl " + mobLvl + "]", ACCENT_GOLD));
+        }, subArg, actionArg, nameArg, mobArg, countArg, mobLevelArg, waveArg);
 
         Command teamJoin = new Command("teamjoin");
         teamJoin.setDefaultExecutor((sender, ctx) -> {
             if (!(sender instanceof Player player)) return;
             UUID leaderId = pendingInvites.remove(player.getUuid());
             if (leaderId == null) {
-                player.sendMessage(Component.text("• ", ACCENT_GOLD)
-                        .append(Component.text("Nie masz żadnego zaproszenia do drużyny.", TEXT_PRIMARY)));
+                player.sendMessage(Component.text("Brak aktywnego zaproszenia.", TEXT_PRIMARY));
                 return;
             }
             Party party = partiesByPlayer.get(leaderId);
             if (party == null || party.members.size() >= MAX_TEAM_SIZE) {
-                player.sendMessage(Component.text("• ", ACCENT_GOLD)
-                        .append(Component.text("Drużyna nie istnieje lub jest już pełna (max 5).", TEXT_PRIMARY)));
+                player.sendMessage(Component.text("Drużyna nie istnieje lub jest pełna.", ACCENT_GOLD));
                 return;
             }
             removeFromParty(player.getUuid());
             party.members.add(player.getUuid());
             partiesByPlayer.put(player.getUuid(), party);
             player.sendNotification(new Notification(
-                    Component.text("Dołączono do drużyny!", ACCENT_GOLD, TextDecoration.BOLD),
+                    Component.text("Dołączono do drużyny!", ACCENT_GREEN, TextDecoration.BOLD),
                     FrameType.TASK,
-                    Material.SPRUCE_PLANKS
+                    Material.LIME_DYE
             ));
             openLobbyGui(player);
         });
@@ -559,50 +667,17 @@ public final class MobArenaManager {
         MinecraftServer.getCommandManager().register(teamJoin);
     }
 
-    private void sendLobbyDialogNotice(Player player) {
-        Party party = getOrCreateParty(player.getUuid());
-        int targetLevel = party.selectedLevel != null ? party.selectedLevel : getUnlockedLevel(party.leader);
-        LevelConfig cfg = levels.computeIfAbsent(targetLevel, LevelConfig::new);
-        String playLabel = party.selectedLevel != null ? "Pokonaj Wybrany poziom" : "Pokonaj Następny Poziom";
-
-        Dialog dialog = new Dialog.MultiAction(
-                new DialogMetadata(
-                        Component.text("MobArena — Level " + targetLevel + (cfg.bossLevel ? " [BOSS]" : ""), ACCENT_GOLD, TextDecoration.BOLD),
-                        null,
-                        true,
-                        false,
-                        DialogAfterAction.CLOSE,
-                        List.of(
-                                new DialogBody.PlainMessage(
-                                        Component.text("Drużyna: " + party.members.size() + "/" + MAX_TEAM_SIZE, TEXT_PRIMARY),
-                                        DialogBody.PlainMessage.DEFAULT_WIDTH
-                                )
-                        ),
-                        List.of()
-                ),
-                List.of(
-                        new DialogActionButton(Component.text(playLabel, ACCENT_GOLD), null, DialogActionButton.DEFAULT_WIDTH, null),
-                        new DialogActionButton(Component.text("Wybierz poziom", TEXT_PRIMARY), null, DialogActionButton.DEFAULT_WIDTH, null)
-                ),
-                null,
-                1
-        );
-
-        player.sendMessage(Component.text("Otwórz menu MobAreny (Dialog)", ACCENT_GOLD, TextDecoration.BOLD)
-                .clickEvent(ClickEvent.showDialog(dialog)));
-    }
-
     private void sendTeamInviteNotification(Player leader, Player target) {
         target.sendNotification(new Notification(
-                Component.text("Zaproszenie od: " + leader.getUsername(), ACCENT_GOLD, TextDecoration.BOLD),
+                Component.text("Zaproszenie: " + leader.getUsername(), ACCENT_GOLD, TextDecoration.BOLD),
                 FrameType.GOAL,
-                Material.SPRUCE_PLANKS
+                Material.PAPER
         ));
         showTitle(target,
                 Component.text("ZAPROSZENIE", ACCENT_GOLD, TextDecoration.BOLD),
-                Component.text("Gracz: " + leader.getUsername() + " • /teamjoin", TEXT_PRIMARY),
+                Component.text(leader.getUsername() + " • /teamjoin", TEXT_PRIMARY),
                 4);
-        target.sendMessage(Component.text("Jesteś zaproszony do drużyny od Gracza: " + leader.getUsername() + " — wpisz /teamjoin", ACCENT_GOLD));
+        target.sendMessage(Component.text("Zaproszenie do drużyny od " + leader.getUsername() + " — wpisz /teamjoin", ACCENT_GOLD));
     }
 
     private Party getOrCreateParty(UUID uuid) {
@@ -622,90 +697,102 @@ public final class MobArenaManager {
 
     private ItemStack levelSkullIcon(int lvl, LevelConfig cfg, boolean locked, boolean selected) {
         boolean isBoss = cfg.bossLevel;
-        Material mat = locked
-                ? Material.BARRIER
-                : (isBoss ? Material.WITHER_SKELETON_SKULL : Material.SKELETON_SKULL);
-        float cmd = isBoss ? CMD_LEVEL_BOSS : CMD_LEVEL_SKULL;
+        Material mat = locked ? Material.BARRIER : (isBoss ? Material.WITHER_SKELETON_SKULL : Material.SKELETON_SKULL);
+        String modelId = isBoss ? MODEL_LEVEL_BOSS : MODEL_LEVEL_SKULL;
 
         List<Component> lore = new ArrayList<>();
-        lore.add(Component.text(isBoss ? "Typ: BOSS LEVEL" : "Typ: Zwykły level", ACCENT_GOLD));
+        lore.add(Component.text(isBoss ? "Typ: BOSS" : "Typ: Standard", ACCENT_GOLD));
         lore.add(Component.text("Fale: " + cfg.wavesCount, TEXT_PRIMARY));
-        if (locked) {
-            lore.add(Component.text("Zablokowany", TEXT_PRIMARY));
-        } else if (selected) {
-            lore.add(Component.text("Wybrany poziom", ACCENT_GOLD, TextDecoration.BOLD));
+        if (locked) lore.add(Component.text("Zablokowany", ACCENT_RED));
+        else if (selected) lore.add(Component.text("Wybrany poziom", ACCENT_GREEN, TextDecoration.BOLD));
+        else lore.add(Component.text("Kliknij, aby wybrać", TEXT_MUTED));
+
+        ItemStack.Builder builder = ItemStack.builder(mat)
+                .customName(Component.text("Level " + lvl + (isBoss ? " [BOSS]" : ""), ACCENT_GOLD, TextDecoration.BOLD))
+                .lore(lore);
+        if (!locked) {
+            builder.set(DataComponents.ITEM_MODEL, modelId);
         }
-
-        return ItemStack.builder(mat)
-                .set(DataComponents.CUSTOM_MODEL_DATA, new CustomModelData(List.of(cmd), List.of(), List.of(), List.of()))
-                .customName(Component.text(GUI_LEVEL_PREFIX + lvl + (isBoss ? " [BOSS]" : ""), ACCENT_GOLD, TextDecoration.BOLD))
-                .lore(lore)
-                .build();
+        return builder.build();
     }
 
-    private ItemStack plankBorder() {
-        return ItemStack.builder(Material.OAK_PLANKS)
-                .customName(Component.text(" ", TEXT_PRIMARY))
-                .build();
+    private void applyCleanGlassTheme(Inventory inv) {
+        ItemStack outer = ItemStack.builder(Material.BLACK_STAINED_GLASS_PANE).customName(Component.text(" ")).build();
+        ItemStack accent = ItemStack.builder(Material.GRAY_STAINED_GLASS_PANE).customName(Component.text(" ")).build();
+        int size = inv.getSize();
+        for (int i = 0; i < size; i++) {
+            int row = i / 9;
+            int col = i % 9;
+            if (row == 0 || row == (size / 9) - 1) inv.setItemStack(i, (col == 0 || col == 8) ? accent : outer);
+            else if (col == 0 || col == 8) inv.setItemStack(i, accent);
+        }
     }
 
-    private ItemStack playerHead(UUID uuid) {
+    private ItemStack playerHead(UUID uuid, String roleLabel) {
         Player p = MinecraftServer.getConnectionManager().getOnlinePlayers().stream()
-                .filter(pl -> pl.getUuid().equals(uuid))
-                .findFirst()
-                .orElse(null);
+                .filter(pl -> pl.getUuid().equals(uuid)).findFirst().orElse(null);
         String name = p != null ? p.getUsername() : uuid.toString().substring(0, 8);
         return ItemStack.builder(Material.PLAYER_HEAD)
                 .set(DataComponents.PROFILE, new ResolvableProfile(new ResolvableProfile.Partial(name, uuid, List.of())))
                 .customName(Component.text(name, ACCENT_GOLD, TextDecoration.BOLD))
+                .lore(List.of(Component.text(roleLabel, TEXT_PRIMARY)))
+                .build();
+    }
+
+    private ItemStack addMemberSlotButton() {
+        return ItemStack.builder(Material.PAPER)
+                .set(DataComponents.ITEM_MODEL, MODEL_SEARCH_LENS)
+                .customName(Component.text("Dodaj członków", ACCENT_GOLD, TextDecoration.BOLD))
+                .lore(List.of(Component.text("Kliknij, aby zaprosić", TEXT_MUTED)))
                 .build();
     }
 
     private void openLobbyGui(Player player) {
         Party party = getOrCreateParty(player.getUuid());
         boolean isLeader = party.leader.equals(player.getUuid());
-        int targetLevel = party.selectedLevel != null ? party.selectedLevel : getUnlockedLevel(party.leader);
-        LevelConfig cfg = levels.computeIfAbsent(targetLevel, LevelConfig::new);
+        int unlocked = getUnlockedLevel(party.leader);
+        int selectedLevel = party.selectedLevel != null ? party.selectedLevel : unlocked;
+        LevelConfig selectedCfg = levels.computeIfAbsent(selectedLevel, LevelConfig::new);
 
-        Inventory inv = new Inventory(InventoryType.CHEST_3_ROW, Component.text(GUI_LOBBY_TITLE));
-        ItemStack wood = plankBorder();
-        for (int i = 0; i < 27; i++) inv.setItemStack(i, wood);
+        Inventory inv = new Inventory(InventoryType.CHEST_6_ROW, Component.text(GUI_LOBBY_TITLE));
+        applyCleanGlassTheme(inv);
 
-        inv.setItemStack(4, levelSkullIcon(targetLevel, cfg, false, party.selectedLevel != null));
+        for (int i = 0; i < LOBBY_LEVEL_SLOTS.length; i++) {
+            int slot = LOBBY_LEVEL_SLOTS[i];
+            int lvl = selectedLevel + (i - 2);
+            if (lvl < 1) {
+                inv.setItemStack(slot, ItemStack.builder(Material.GRAY_STAINED_GLASS_PANE).customName(Component.text(" ")).build());
+                continue;
+            }
+            LevelConfig cfg = levels.computeIfAbsent(lvl, LevelConfig::new);
+            inv.setItemStack(slot, levelSkullIcon(lvl, cfg, lvl > unlocked, slot == LOBBY_CENTER_LEVEL_SLOT));
+        }
 
         if (isLeader) {
-            String label = party.selectedLevel != null ? "Pokonaj Wybrany poziom" : "Pokonaj Następny Poziom";
-            inv.setItemStack(13, ItemStack.builder(Material.LIME_DYE)
-                    .set(DataComponents.CUSTOM_MODEL_DATA, new CustomModelData(List.of(CMD_PLAY_BUTTON), List.of(), List.of(), List.of()))
-                    .customName(Component.text("▶ " + label, ACCENT_GOLD, TextDecoration.BOLD))
+            inv.setItemStack(LOBBY_START_SLOT, ItemStack.builder(Material.LIME_DYE)
+                    .set(DataComponents.ITEM_MODEL, MODEL_PLAY_BUTTON)
+                    .customName(Component.text("Start", ACCENT_GREEN, TextDecoration.BOLD))
                     .lore(List.of(
-                            Component.text("Level " + targetLevel + (cfg.bossLevel ? " [BOSS]" : ""), TEXT_PRIMARY),
-                            Component.text("Mnożnik HP: x" + String.format(Locale.US, "%.2f", Math.pow(HP_MULTIPLIER_PER_EXTRA_PLAYER, party.members.size() - 1)), TEXT_PRIMARY)
+                            Component.text("Poziom: " + selectedLevel + (selectedCfg.bossLevel ? " [BOSS]" : ""), TEXT_PRIMARY),
+                            Component.text("Mnożnik HP: x" + String.format(Locale.US, "%.2f", hpMultiplierForParty(party)), TEXT_MUTED)
                     ))
-                    .build());
-
-            inv.setItemStack(11, ItemStack.builder(Material.COMPASS)
-                    .customName(Component.text("Wybierz poziom", ACCENT_GOLD, TextDecoration.BOLD))
-                    .build());
-
-            inv.setItemStack(15, ItemStack.builder(Material.PAPER)
-                    .set(DataComponents.CUSTOM_MODEL_DATA, new CustomModelData(List.of(CMD_SEARCH_LENS), List.of(), List.of(), List.of()))
-                    .customName(Component.text("Dodaj członków", ACCENT_GOLD, TextDecoration.BOLD))
-                    .lore(List.of(Component.text("Drużyna: " + party.members.size() + "/" + MAX_TEAM_SIZE, TEXT_PRIMARY)))
                     .build());
         } else {
             boolean isReady = party.ready.contains(player.getUuid());
-            inv.setItemStack(13, ItemStack.builder(isReady ? Material.LIME_CONCRETE : Material.SPRUCE_PLANKS)
-                    .customName(Component.text("Gotowość" + (isReady ? " (OK)" : ""), ACCENT_GOLD, TextDecoration.BOLD))
+            inv.setItemStack(LOBBY_START_SLOT, ItemStack.builder(isReady ? Material.LIME_CONCRETE : Material.GRAY_CONCRETE)
+                    .customName(Component.text(isReady ? "Gotowy" : "Gotowość", isReady ? ACCENT_GREEN : ACCENT_GOLD, TextDecoration.BOLD))
                     .build());
         }
 
-        int[] headSlots = {18, 19, 20, 21, 22};
-        for (int i = 0; i < party.members.size() && i < headSlots.length; i++) {
-            inv.setItemStack(headSlots[i], playerHead(party.members.get(i)));
+        inv.setItemStack(LOBBY_LEADER_SLOT, playerHead(party.leader, "Właściciel"));
+
+        List<UUID> nonLeaders = party.members.stream().filter(id -> !id.equals(party.leader)).toList();
+        for (int i = 0; i < LOBBY_MEMBER_SLOTS.length; i++) {
+            int slot = LOBBY_MEMBER_SLOTS[i];
+            inv.setItemStack(slot, i < nonLeaders.size() ? playerHead(nonLeaders.get(i), "Gracz " + (i + 1)) : addMemberSlotButton());
         }
 
-        openGuis.put(player.getUuid(), new GuiSession(GuiMode.LOBBY, targetLevel));
+        openGuis.put(player.getUuid(), new GuiSession(GuiMode.LOBBY, selectedLevel, 1));
         player.openInventory(inv);
     }
 
@@ -713,30 +800,37 @@ public final class MobArenaManager {
         Party party = getOrCreateParty(player.getUuid());
         boolean isLeader = party.leader.equals(player.getUuid());
 
-        if (!isLeader) {
-            if (slot == 13) {
-                if (!party.ready.add(player.getUuid())) {
-                    party.ready.remove(player.getUuid());
-                }
-                openLobbyGui(player);
+        for (int levelSlot : LOBBY_LEVEL_SLOTS) {
+            if (slot == levelSlot) {
+                openSelectLevelGui(player, 0);
+                return;
             }
-            return;
         }
-
-        if (slot == 11) {
-            openSelectLevelGui(player, 0);
-        } else if (slot == 15) {
-            openInviteGui(player);
-        } else if (slot == 13) {
+        if (slot == LOBBY_START_SLOT) {
+            if (!isLeader) {
+                if (!party.ready.add(player.getUuid())) party.ready.remove(player.getUuid());
+                openLobbyGui(player);
+                return;
+            }
             int lvl = party.selectedLevel != null ? party.selectedLevel : getUnlockedLevel(player.getUuid());
             List<String> schematics = listSchematics();
             if (schematics.isEmpty()) {
-                player.sendMessage(Component.text("• ", ACCENT_GOLD)
-                        .append(Component.text("Brak zapisanych schematów areny!", TEXT_PRIMARY)));
+                player.sendMessage(Component.text("Brak schematów areny!", ACCENT_RED));
                 return;
             }
             player.closeInventory();
             startArena(player, schematics.get(0), lvl, false);
+            return;
+        }
+        for (int memberSlot : LOBBY_MEMBER_SLOTS) {
+            if (slot == memberSlot) {
+                if (!isLeader) {
+                    player.sendMessage(Component.text("Tylko właściciel może zapraszać.", ACCENT_GOLD));
+                    return;
+                }
+                openInviteGui(player);
+                return;
+            }
         }
     }
 
@@ -747,168 +841,180 @@ public final class MobArenaManager {
         int clamped = Math.max(0, Math.min(maxOffset, offset));
         carouselOffsets.put(player.getUuid(), clamped);
 
-        Inventory inv = new Inventory(InventoryType.CHEST_3_ROW, Component.text(GUI_SELECT_LEVEL_TITLE));
-        ItemStack wood = plankBorder();
-        for (int i = 0; i < 27; i++) inv.setItemStack(i, wood);
-
-        inv.setItemStack(9, ItemStack.builder(Material.ARROW)
-                .customName(Component.text("← W lewo (kółko w górę)", ACCENT_GOLD))
-                .build());
-        inv.setItemStack(17, ItemStack.builder(Material.ARROW)
-                .customName(Component.text("W prawo (kółko w dół) →", ACCENT_GOLD))
-                .build());
+        Inventory inv = new Inventory(InventoryType.CHEST_6_ROW, Component.text(GUI_SELECT_LEVEL_TITLE));
+        applyCleanGlassTheme(inv);
+        inv.setItemStack(18, ItemStack.builder(Material.ARROW).customName(Component.text("← Poprzednie", ACCENT_GOLD)).build());
+        inv.setItemStack(26, ItemStack.builder(Material.ARROW).customName(Component.text("Następne →", ACCENT_GOLD)).build());
 
         Party party = getOrCreateParty(player.getUuid());
         for (int i = 0; i < 5 && (clamped + i) < allLevels.size(); i++) {
             int lvl = allLevels.get(clamped + i);
-            LevelConfig cfg = levels.get(lvl);
-            boolean locked = lvl > unlocked;
-            boolean selected = Objects.equals(party.selectedLevel, lvl);
-            inv.setItemStack(11 + i, levelSkullIcon(lvl, cfg, locked, selected));
+            inv.setItemStack(20 + i, levelSkullIcon(lvl, levels.get(lvl), lvl > unlocked, Objects.equals(party.selectedLevel, lvl)));
         }
+        inv.setItemStack(49, ItemStack.builder(Material.BARRIER).customName(Component.text("Powrót", TEXT_PRIMARY)).build());
 
-        inv.setItemStack(26, ItemStack.builder(Material.SPRUCE_DOOR)
-                .customName(Component.text("Powrót", TEXT_PRIMARY))
-                .build());
-
-        openGuis.put(player.getUuid(), new GuiSession(GuiMode.SELECT_LEVEL, clamped));
+        openGuis.put(player.getUuid(), new GuiSession(GuiMode.SELECT_LEVEL, clamped, 1));
         player.openInventory(inv);
     }
 
     private void handleSelectLevelClick(Player player, int slot) {
         int offset = carouselOffsets.getOrDefault(player.getUuid(), 0);
-        if (slot == 9) {
-            openSelectLevelGui(player, offset - 1);
-            return;
-        }
-        if (slot == 17) {
-            openSelectLevelGui(player, offset + 1);
-            return;
-        }
-        if (slot == 26) {
-            openLobbyGui(player);
-            return;
-        }
-        if (slot >= 11 && slot <= 15) {
+        if (slot == 18) { openSelectLevelGui(player, offset - 1); return; }
+        if (slot == 26) { openSelectLevelGui(player, offset + 1); return; }
+        if (slot == 49) { openLobbyGui(player); return; }
+        if (slot >= 20 && slot <= 24) {
             List<Integer> allLevels = new ArrayList<>(levels.keySet());
-            int idx = offset + (slot - 11);
+            int idx = offset + (slot - 20);
             if (idx < 0 || idx >= allLevels.size()) return;
             int lvl = allLevels.get(idx);
             if (lvl > getUnlockedLevel(player.getUuid())) return;
-            Party party = getOrCreateParty(player.getUuid());
-            party.selectedLevel = lvl;
+            getOrCreateParty(player.getUuid()).selectedLevel = lvl;
             openLobbyGui(player);
         }
     }
 
     private void openInviteGui(Player player) {
-        Inventory inv = new Inventory(InventoryType.CHEST_3_ROW, Component.text(GUI_INVITE_TITLE));
-        ItemStack wood = plankBorder();
-        for (int i = 0; i < 27; i++) inv.setItemStack(i, wood);
+        Inventory inv = new Inventory(InventoryType.CHEST_6_ROW, Component.text(GUI_INVITE_TITLE));
+        applyCleanGlassTheme(inv);
 
         List<Player> online = MinecraftServer.getConnectionManager().getOnlinePlayers().stream()
-                .filter(p -> !p.getUuid().equals(player.getUuid()))
-                .limit(18)
-                .toList();
-
-        for (int i = 0; i < online.size(); i++) {
-            Player target = online.get(i);
-            inv.setItemStack(i, ItemStack.builder(Material.PLAYER_HEAD)
-                    .set(DataComponents.PROFILE, new ResolvableProfile(new ResolvableProfile.Partial(target.getUsername(), target.getUuid(), List.of())))
-                    .customName(Component.text("Zaproś: " + target.getUsername(), ACCENT_GOLD))
-                    .build());
+                .filter(p -> !p.getUuid().equals(player.getUuid())).limit(28).toList();
+        int idx = 0;
+        for (int row = 1; row <= 4 && idx < online.size(); row++) {
+            for (int col = 1; col <= 7 && idx < online.size(); col++) {
+                Player target = online.get(idx++);
+                inv.setItemStack(row * 9 + col, ItemStack.builder(Material.PLAYER_HEAD)
+                        .set(DataComponents.PROFILE, new ResolvableProfile(new ResolvableProfile.Partial(target.getUsername(), target.getUuid(), List.of())))
+                        .customName(Component.text("Zaproś: " + target.getUsername(), ACCENT_GOLD)).build());
+            }
         }
-
-        inv.setItemStack(22, ItemStack.builder(Material.PAPER)
-                .set(DataComponents.CUSTOM_MODEL_DATA, new CustomModelData(List.of(CMD_SEARCH_LENS), List.of(), List.of(), List.of()))
-                .customName(Component.text("Wyszukaj gracza (użyj /teamjoin u celu)", ACCENT_GOLD))
-                .build());
-        inv.setItemStack(26, ItemStack.builder(Material.SPRUCE_DOOR)
-                .customName(Component.text("Powrót", TEXT_PRIMARY))
-                .build());
-
-        openGuis.put(player.getUuid(), new GuiSession(GuiMode.INVITE_PLAYERS, -1));
+        inv.setItemStack(49, ItemStack.builder(Material.BARRIER).customName(Component.text("Powrót", TEXT_PRIMARY)).build());
+        openGuis.put(player.getUuid(), new GuiSession(GuiMode.INVITE_PLAYERS, -1, 1));
         player.openInventory(inv);
     }
 
     private void handleInviteClick(Player player, int slot) {
-        if (slot == 26) {
-            openLobbyGui(player);
+        if (slot == 49) { openLobbyGui(player); return; }
+        int row = slot / 9, col = slot % 9;
+        if (row < 1 || row > 4 || col < 1 || col > 7) return;
+        int slotIndex = (row - 1) * 7 + (col - 1);
+        List<Player> online = MinecraftServer.getConnectionManager().getOnlinePlayers().stream()
+                .filter(p -> !p.getUuid().equals(player.getUuid())).limit(28).toList();
+        if (slotIndex < 0 || slotIndex >= online.size()) return;
+        Player target = online.get(slotIndex);
+        Party party = getOrCreateParty(player.getUuid());
+        if (party.members.size() >= MAX_TEAM_SIZE) {
+            player.sendMessage(Component.text("Drużyna jest pełna (max 5).", ACCENT_GOLD));
             return;
         }
-        if (slot >= 0 && slot < 18) {
-            List<Player> online = MinecraftServer.getConnectionManager().getOnlinePlayers().stream()
-                    .filter(p -> !p.getUuid().equals(player.getUuid()))
-                    .limit(18)
-                    .toList();
-            if (slot >= online.size()) return;
-            Player target = online.get(slot);
-            Party party = getOrCreateParty(player.getUuid());
-            if (party.members.size() >= MAX_TEAM_SIZE) {
-                player.sendMessage(Component.text("Drużyna ma już maksymalnie 5 osób.", ACCENT_GOLD));
-                return;
-            }
-            pendingInvites.put(target.getUuid(), player.getUuid());
-            sendTeamInviteNotification(player, target);
-            player.sendMessage(Component.text("Wysłano zaproszenie do " + target.getUsername(), TEXT_PRIMARY));
-        }
+        pendingInvites.put(target.getUuid(), player.getUuid());
+        sendTeamInviteNotification(player, target);
+        player.sendMessage(Component.text("Wysłano zaproszenie do " + target.getUsername(), TEXT_PRIMARY));
     }
 
-    private void openEditLevelGui(Player player, int level) {
-        LevelConfig cfg = levels.computeIfAbsent(level, LevelConfig::new);
-        Inventory inv = new Inventory(InventoryType.CHEST_3_ROW, Component.text(GUI_EDIT_LEVEL_PREFIX + level));
-        ItemStack wood = plankBorder();
-        for (int i = 0; i < 27; i++) inv.setItemStack(i, wood);
+    private int mobEditSlot(int index) {
+        return 10 + index + (index >= 7 ? 2 : 0);
+    }
 
-        for (int i = 0; i < SUPPORTED_MOBS.size(); i++) {
-            EntityType type = SUPPORTED_MOBS.get(i);
-            int count = cfg.mobs.getOrDefault(type, 0);
-            inv.setItemStack(i, ItemStack.builder(Material.SPAWNER)
-                    .amount(Math.max(1, Math.min(64, count)))
-                    .customName(Component.text(type.key().value() + " x" + count, ACCENT_GOLD))
-                    .build());
+    private void openEditLevelGui(Player player, int level, int wave) {
+        LevelConfig cfg = levels.computeIfAbsent(level, LevelConfig::new);
+        int clampedWave = Math.max(1, Math.min(cfg.wavesCount, wave));
+        WaveConfig wc = cfg.wave(clampedWave);
+
+        Inventory inv = new Inventory(InventoryType.CHEST_6_ROW,
+                Component.text(GUI_EDIT_LEVEL_PREFIX + level + " • Fala " + clampedWave + "/" + cfg.wavesCount));
+        applyCleanGlassTheme(inv);
+
+        MobPreset[] presets = MobPreset.values();
+        for (int i = 0; i < presets.length; i++) {
+            MobPreset p = presets[i];
+            MobEntry entry = wc.mobs.get(p.id);
+            int count = entry != null ? entry.count() : 0;
+            int mobLvl = entry != null ? entry.mobLevel() : 1;
+            int slot = mobEditSlot(i);
+            inv.setItemStack(slot, ItemStack.builder(p.icon)
+                    .amount(Math.max(1, Math.min(64, count == 0 ? 1 : count)))
+                    .customName(Component.text(p.label + " x" + count + " [Lvl " + mobLvl + "]", ACCENT_GOLD))
+                    .lore(List.of(
+                            Component.text("Fala " + clampedWave + " • HP: " + (int) scaledMobHp(p, mobLvl), TEXT_PRIMARY),
+                            Component.text("Dmg: " + String.format(Locale.US, "%.1f", scaledMobDamage(p, mobLvl)), TEXT_MUTED),
+                            Component.text("Klik: +1 ilość (po 8 reset + Lvl+1)", TEXT_MUTED)
+                    )).build());
         }
-        inv.setItemStack(23, ItemStack.builder(cfg.bossLevel ? Material.WITHER_SKELETON_SKULL : Material.SKELETON_SKULL)
-                .set(DataComponents.CUSTOM_MODEL_DATA, new CustomModelData(List.of(cfg.bossLevel ? CMD_LEVEL_BOSS : CMD_LEVEL_SKULL), List.of(), List.of(), List.of()))
-                .customName(Component.text("Typ: " + (cfg.bossLevel ? "BOSS LEVEL" : "ZWYKŁY LEVEL"), ACCENT_GOLD, TextDecoration.BOLD))
-                .build());
-        inv.setItemStack(24, ItemStack.builder(Material.CLOCK)
-                .customName(Component.text("Fale: " + cfg.wavesCount, ACCENT_GOLD))
-                .build());
-        inv.setItemStack(26, ItemStack.builder(Material.SPRUCE_DOOR)
-                .customName(Component.text("Zamknij", TEXT_PRIMARY))
-                .build());
-        openGuis.put(player.getUuid(), new GuiSession(GuiMode.EDIT_LEVEL, level));
+
+        inv.setItemStack(18, ItemStack.builder(Material.ARROW)
+                .customName(Component.text("← Poprzednia fala", ACCENT_GOLD)).build());
+        inv.setItemStack(26, ItemStack.builder(Material.ARROW)
+                .customName(Component.text("Następna fala →", ACCENT_GOLD)).build());
+
+        inv.setItemStack(30, ItemStack.builder(cfg.bossLevel ? Material.WITHER_SKELETON_SKULL : Material.SKELETON_SKULL)
+                .set(DataComponents.ITEM_MODEL, cfg.bossLevel ? MODEL_LEVEL_BOSS : MODEL_LEVEL_SKULL)
+                .customName(Component.text("Typ: " + (cfg.bossLevel ? "BOSS" : "ZWYKŁY"), ACCENT_GOLD, TextDecoration.BOLD)).build());
+        inv.setItemStack(32, ItemStack.builder(Material.CLOCK)
+                .customName(Component.text("Dodaj falę (obecnie " + cfg.wavesCount + ")", ACCENT_GOLD)).build());
+        inv.setItemStack(49, ItemStack.builder(Material.BARRIER)
+                .customName(Component.text("Zamknij", TEXT_PRIMARY)).build());
+
+        openGuis.put(player.getUuid(), new GuiSession(GuiMode.EDIT_LEVEL, level, clampedWave));
         player.openInventory(inv);
     }
 
-    private void handleEditLevelGuiClick(Player player, int level, int slot) {
+    private void handleEditLevelGuiClick(Player player, int level, int wave, int slot) {
         LevelConfig cfg = levels.computeIfAbsent(level, LevelConfig::new);
-        if (slot == 26) {
-            player.closeInventory();
+        if (slot == 49) { player.closeInventory(); return; }
+        if (slot == 18) {
+            int prev = wave > 1 ? wave - 1 : cfg.wavesCount;
+            openEditLevelGui(player, level, prev);
             return;
         }
-        if (slot == 23) {
+        if (slot == 26) {
+            int next = wave < cfg.wavesCount ? wave + 1 : 1;
+            openEditLevelGui(player, level, next);
+            return;
+        }
+        if (slot == 30) {
             cfg.bossLevel = !cfg.bossLevel;
             saveLevels();
-            openEditLevelGui(player, level);
+            openEditLevelGui(player, level, wave);
             return;
         }
-        if (slot == 24) {
-            cfg.wavesCount = cfg.wavesCount >= 8 ? 1 : cfg.wavesCount + 1;
+        if (slot == 32) {
+            cfg.wavesCount = cfg.wavesCount >= 12 ? 1 : cfg.wavesCount + 1;
+            cfg.wave(cfg.wavesCount);
             saveLevels();
-            openEditLevelGui(player, level);
+            openEditLevelGui(player, level, cfg.wavesCount);
             return;
         }
-        if (slot >= 0 && slot < SUPPORTED_MOBS.size()) {
-            EntityType type = SUPPORTED_MOBS.get(slot);
-            int cur = cfg.mobs.getOrDefault(type, 0);
-            int next = cur >= 10 ? 0 : cur + 1;
-            if (next == 0) cfg.mobs.remove(type);
-            else cfg.mobs.put(type, next);
-            saveLevels();
-            openEditLevelGui(player, level);
+
+        MobPreset[] presets = MobPreset.values();
+        for (int i = 0; i < presets.length; i++) {
+            if (slot == mobEditSlot(i)) {
+                MobPreset p = presets[i];
+                WaveConfig wc = cfg.wave(wave);
+                MobEntry cur = wc.mobs.get(p.id);
+                int count = cur != null ? cur.count() : 0;
+                int mobLvl = cur != null ? cur.mobLevel() : 1;
+                if (count < 8) {
+                    count++;
+                } else {
+                    count = 0;
+                    mobLvl = (mobLvl % 5) + 1;
+                }
+                if (count == 0) wc.mobs.remove(p.id);
+                else wc.mobs.put(p.id, new MobEntry(p, count, mobLvl));
+                saveLevels();
+                openEditLevelGui(player, level, wave);
+                return;
+            }
         }
+    }
+
+    private double scaledMobHp(MobPreset preset, int mobLevel) {
+        return preset.baseHp + (Math.max(1, mobLevel) - 1) * 10.0;
+    }
+
+    private double scaledMobDamage(MobPreset preset, int mobLevel) {
+        return preset.baseDamage + (Math.max(1, mobLevel) - 1) * 1.8;
     }
 
     private double hpMultiplierForParty(Party party) {
@@ -922,6 +1028,7 @@ public final class MobArenaManager {
     }
 
     private void updateBossBar(Player player, ActiveArena active, int totalWaveMobs) {
+        syncPersistentCoinHud(player);
         int alive = active.mobs.size();
         float progress = totalWaveMobs <= 0 ? 0.0f : Math.max(0.0f, Math.min(1.0f, (float) alive / totalWaveMobs));
         String tag = active.bossLevel ? " [BOSS]" : "";
@@ -950,7 +1057,7 @@ public final class MobArenaManager {
 
         if (active.lives <= 0) {
             active.levelCompleted = true;
-            showTitle(player, Component.text("KONIEC GRY", ACCENT_GOLD, TextDecoration.BOLD), Component.text("0/3 żyć", TEXT_PRIMARY), 3);
+            showTitle(player, Component.text("KONIEC GRY", ACCENT_RED, TextDecoration.BOLD), Component.text("0/3 żyć", TEXT_PRIMARY), 3);
             MinecraftServer.getSchedulerManager().buildTask(() -> {
                 if (player.isOnline()) {
                     player.setGameMode(active.previousGameModes.getOrDefault(uuid, GameMode.SURVIVAL));
@@ -972,10 +1079,7 @@ public final class MobArenaManager {
                 remaining[0]--;
                 return;
             }
-            if (active.respawnTask != null) {
-                active.respawnTask.cancel();
-                active.respawnTask = null;
-            }
+            if (active.respawnTask != null) { active.respawnTask.cancel(); active.respawnTask = null; }
             player.setGameMode(active.previousGameModes.getOrDefault(uuid, GameMode.SURVIVAL));
             player.heal();
             player.teleport(active.arenaCenter);
@@ -1003,24 +1107,39 @@ public final class MobArenaManager {
         active.waveInProgress = true;
 
         LevelConfig cfg = levels.get(active.level);
-        Map<EntityType, Integer> baseMobs = (cfg != null && !cfg.mobs.isEmpty()) ? cfg.mobs : Map.of(EntityType.ZOMBIE, 3);
-        double mult = hpMultiplierForParty(partiesByPlayer.get(player.getUuid()));
-        double baseHp = (active.bossLevel ? 45.0 : 10.0) + (active.level - 1) * 4.0;
-        double scaledHp = baseHp * mult;
+        WaveConfig wc = cfg != null ? cfg.waves.get(waveNumber) : null;
+        Collection<MobEntry> entries = (wc != null && !wc.mobs.isEmpty())
+                ? wc.mobs.values()
+                : List.of(new MobEntry(MobPreset.ZOMBIE, 3, 1));
 
-        int spawned = 0;
+        double partyMult = hpMultiplierForParty(partiesByPlayer.get(player.getUuid()));
         List<Pos> pool = active.floorSpawns.isEmpty() ? List.of(active.arenaCenter) : active.floorSpawns;
-        for (var entry : baseMobs.entrySet()) {
-            EntityType type = entry.getKey();
-            int count = entry.getValue() + (waveNumber - 1);
+        int spawned = 0;
+
+        for (MobEntry entry : entries) {
+            int count = Math.max(1, entry.count());
+            int mobLvl = Math.max(1, entry.mobLevel());
+            double hp = scaledMobHp(entry.preset(), mobLvl) * partyMult;
+            double dmg = scaledMobDamage(entry.preset(), mobLvl) * (active.bossLevel ? 1.25 : 1.0);
+
             for (int i = 0; i < count; i++) {
                 Pos base = pool.get(ThreadLocalRandom.current().nextInt(pool.size()));
-                EntityCreature mob = new EntityCreature(type);
-                mob.getAttribute(Attribute.MAX_HEALTH).setBaseValue(scaledHp);
+                EntityCreature mob = new EntityCreature(entry.preset().entityType);
+                mob.getAttribute(Attribute.MAX_HEALTH).setBaseValue(hp);
                 mob.getAttribute(Attribute.MOVEMENT_SPEED).setBaseValue(MOB_ATTR_SPEED);
                 mob.heal();
-                mob.setInstance(active.instance, new Pos(base.x(), base.y() + 0.1, base.z()));
-                active.mobs.add(mob);
+                mob.setCustomName(Component.text(entry.preset().label + " [Lv." + mobLvl + "]", ACCENT_GOLD));
+                mob.setCustomNameVisible(true);
+
+                if (entry.preset().role == MobPreset.Role.MELEE_SWORD) {
+                    mob.setEquipment(EquipmentSlot.MAIN_HAND, ItemStack.of(Material.IRON_SWORD));
+                } else if (entry.preset().role == MobPreset.Role.RANGED_BOW) {
+                    mob.setEquipment(EquipmentSlot.MAIN_HAND, ItemStack.of(Material.BOW));
+                }
+
+                double yOffset = entry.preset().role == MobPreset.Role.FLYING_SWOOP ? 2.5 : 0.1;
+                mob.setInstance(active.instance, new Pos(base.x(), base.y() + yOffset, base.z()));
+                active.mobs.add(new SpawnedMob(mob, entry.preset(), mobLvl, dmg));
                 spawned++;
             }
         }
@@ -1035,16 +1154,15 @@ public final class MobArenaManager {
         active.waveInProgress = false;
         active.waveSpawning = false;
 
-        int currentUnlock = getUnlockedLevel(uuid);
-        if (active.level >= currentUnlock) {
-            unlockedLevels.put(uuid, active.level + 1);
-        }
-        Party party = partiesByPlayer.get(uuid);
-        if (party != null && party.leader.equals(uuid)) {
-            party.selectedLevel = null;
-        }
+        long levelReward = active.level * 120L + (active.bossLevel ? 250L : 0L);
+        grantArenaCoins(player, active, levelReward, "ukończenie levelu");
 
-        showTitle(player, Component.text("UKOŃCZONO", ACCENT_GOLD, TextDecoration.BOLD), Component.text("Level " + active.level, TEXT_PRIMARY), 3);
+        int currentUnlock = getUnlockedLevel(uuid);
+        if (active.level >= currentUnlock) unlockedLevels.put(uuid, active.level + 1);
+        Party party = partiesByPlayer.get(uuid);
+        if (party != null && party.leader.equals(uuid)) party.selectedLevel = null;
+
+        showTitle(player, Component.text("UKOŃCZONO", ACCENT_GREEN, TextDecoration.BOLD), Component.text("Level " + active.level, TEXT_PRIMARY), 3);
         MinecraftServer.getSchedulerManager().buildTask(() -> {
             if (player.isOnline()) {
                 player.setGameMode(active.previousGameModes.getOrDefault(uuid, GameMode.SURVIVAL));
@@ -1064,9 +1182,7 @@ public final class MobArenaManager {
                 if (active.editMode || active.levelCompleted || active.respawningPlayer) continue;
 
                 Player player = MinecraftServer.getConnectionManager().getOnlinePlayers().stream()
-                        .filter(p -> p.getUuid().equals(uuid))
-                        .findFirst()
-                        .orElse(null);
+                        .filter(p -> p.getUuid().equals(uuid)).findFirst().orElse(null);
                 if (player == null || !player.isOnline() || !Objects.equals(player.getInstance(), active.instance)) continue;
 
                 if (player.getPosition().y() < VOID_Y_THRESHOLD) {
@@ -1078,57 +1194,92 @@ public final class MobArenaManager {
                     continue;
                 }
 
-                active.mobs.removeIf(m -> m.isRemoved() || m.getHealth() <= 0);
+                int beforeCount = active.mobs.size();
+                active.mobs.removeIf(m -> m.entity.isRemoved() || m.entity.getHealth() <= 0);
+                int killedNow = Math.max(0, beforeCount - active.mobs.size());
+                if (killedNow > 0) {
+                    grantArenaCoins(player, active, killedNow * (15L + active.level * 5L), "moby");
+                }
                 updateBossBar(player, active, Math.max(active.mobs.size(), 1));
 
                 Pos targetPos = player.getPosition();
-                for (EntityCreature mob : new ArrayList<>(active.mobs)) {
+                for (SpawnedMob sm : new ArrayList<>(active.mobs)) {
+                    EntityCreature mob = sm.entity;
                     if (mob.isRemoved()) continue;
                     Pos mobPos = mob.getPosition();
                     double dx = targetPos.x() - mobPos.x();
                     double dz = targetPos.z() - mobPos.z();
-                    double distSq = dx * dx + dz * dz;
+                    double dist = Math.sqrt(dx * dx + dz * dz);
                     mob.lookAt(player);
 
                     long resumeAfter = active.resumeChaseAfterMs.getOrDefault(mob.getUuid(), 0L);
                     if (now < resumeAfter) continue;
 
-                    if (distSq > 2.8) {
-                        double len = Math.sqrt(distSq);
-                        if (len > 0.001) {
-                            double nx = dx / len;
-                            double nz = dz / len;
-                            double vy = !mob.isOnGround()
-                                    ? Math.max(-15.0, mob.getVelocity().y() - MOB_GRAVITY_PER_TICK)
-                                    : (hasStepInFront(active.instance, mobPos, nx, nz) ? MOB_JUMP_SPEED_BLOCKS_PER_SEC : 0.0);
-                            mob.setVelocity(new Vec(nx * MOB_MOVE_SPEED_BLOCKS_PER_SEC, vy, nz * MOB_MOVE_SPEED_BLOCKS_PER_SEC));
+                    if (sm.preset.role == MobPreset.Role.RANGED_BOW) {
+                        if (dist > 13.0) {
+                            moveTowards(active.instance, mob, mobPos, dx, dz, dist, MOB_MOVE_SPEED_BLOCKS_PER_SEC);
+                        } else if (dist < 6.0) {
+                            moveTowards(active.instance, mob, mobPos, -dx, -dz, dist, MOB_MOVE_SPEED_BLOCKS_PER_SEC * 0.75);
+                        } else {
+                            mob.setVelocity(new Vec(0, !mob.isOnGround() ? -MOB_GRAVITY_PER_TICK : 0, 0));
+                        }
+                        long lastAtk = active.lastAttackMs.getOrDefault(mob.getUuid(), 0L);
+                        if (dist <= 16.0 && now - lastAtk >= RANGED_COOLDOWN_MS) {
+                            active.lastAttackMs.put(mob.getUuid(), now);
+                            mob.swingMainHand();
+                            float dmg = (float) sm.damage;
+                            if (player.getHealth() - dmg <= 0.0f) { handlePlayerArenaDeath(player, active); break; }
+                            player.damage(DamageType.ARROW, dmg);
+                        }
+                    } else if (sm.preset.role == MobPreset.Role.FLYING_SWOOP) {
+                        double dy = (targetPos.y() + 1.2) - mobPos.y();
+                        double len = Math.max(0.001, Math.sqrt(dx * dx + dy * dy + dz * dz));
+                        if (dist > 2.4) {
+                            mob.setVelocity(new Vec((dx / len) * 4.2, (dy / len) * 2.5, (dz / len) * 4.2));
+                        } else {
+                            tryMeleeHit(player, active, sm, now);
                         }
                     } else {
-                        long lastAtk = active.lastAttackMs.getOrDefault(mob.getUuid(), 0L);
-                        if (now - lastAtk >= MOB_ATTACK_COOLDOWN_MS) {
-                            active.lastAttackMs.put(mob.getUuid(), now);
-                            active.resumeChaseAfterMs.put(mob.getUuid(), now + POST_HIT_CHASE_DELAY_MS);
-                            float dmg = active.bossLevel ? 4.0f : 2.0f;
-                            if (player.getHealth() - dmg <= 0.0f) {
-                                handlePlayerArenaDeath(player, active);
-                                break;
-                            }
-                            player.damage(DamageType.MOB_ATTACK, dmg);
-                            mob.swingMainHand();
+                        if (dist > 1.7) {
+                            moveTowards(active.instance, mob, mobPos, dx, dz, dist, MOB_MOVE_SPEED_BLOCKS_PER_SEC);
+                        } else {
+                            tryMeleeHit(player, active, sm, now);
                         }
                     }
                 }
 
                 if (active.waveInProgress && !active.waveSpawning && now >= active.spawnGraceUntilMs && active.mobs.isEmpty()) {
                     active.waveInProgress = false;
-                    if (active.currentWave < active.totalWaves) {
-                        scheduleWave(player, active, active.currentWave + 1);
-                    } else {
-                        completeLevelAndReturnToSpawn(player, uuid, active);
-                    }
+                    grantArenaCoins(player, active, active.currentWave * 45L, "fala " + active.currentWave);
+                    if (active.currentWave < active.totalWaves) scheduleWave(player, active, active.currentWave + 1);
+                    else completeLevelAndReturnToSpawn(player, uuid, active);
                 }
             }
         }).repeat(1, TimeUnit.SERVER_TICK).schedule();
+    }
+
+    private void moveTowards(InstanceContainer instance, EntityCreature mob, Pos mobPos, double dx, double dz, double dist, double speed) {
+        if (dist <= 0.001) return;
+        double nx = dx / dist, nz = dz / dist;
+        double vy = !mob.isOnGround()
+                ? Math.max(-15.0, mob.getVelocity().y() - MOB_GRAVITY_PER_TICK)
+                : (hasStepInFront(instance, mobPos, nx, nz) ? MOB_JUMP_SPEED_BLOCKS_PER_SEC : 0.0);
+        mob.setVelocity(new Vec(nx * speed, vy, nz * speed));
+    }
+
+    private void tryMeleeHit(Player player, ActiveArena active, SpawnedMob sm, long now) {
+        EntityCreature mob = sm.entity;
+        long lastAtk = active.lastAttackMs.getOrDefault(mob.getUuid(), 0L);
+        if (now - lastAtk < MOB_ATTACK_COOLDOWN_MS) return;
+        active.lastAttackMs.put(mob.getUuid(), now);
+        active.resumeChaseAfterMs.put(mob.getUuid(), now + POST_HIT_CHASE_DELAY_MS);
+        float dmg = (float) sm.damage;
+        if (player.getHealth() - dmg <= 0.0f) {
+            handlePlayerArenaDeath(player, active);
+            return;
+        }
+        player.damage(DamageType.MOB_ATTACK, dmg);
+        mob.swingMainHand();
     }
 
     private boolean hasStepInFront(InstanceContainer instance, Pos mobPos, double nx, double nz) {
@@ -1140,8 +1291,8 @@ public final class MobArenaManager {
 
     private void clearMobs(ActiveArena active) {
         synchronized (active.mobs) {
-            for (Entity mob : active.mobs) {
-                if (!mob.isRemoved()) mob.remove();
+            for (SpawnedMob sm : active.mobs) {
+                if (!sm.entity.isRemoved()) sm.entity.remove();
             }
             active.mobs.clear();
         }
@@ -1156,8 +1307,11 @@ public final class MobArenaManager {
                 int lvl = entry.getKey();
                 LevelConfig cfg = entry.getValue();
                 lines.add("LEVEL;" + lvl + ";" + cfg.wavesCount + ";" + cfg.bossLevel);
-                for (var m : cfg.mobs.entrySet()) {
-                    lines.add("MOB;" + lvl + ";" + m.getKey().key().asString() + ";" + m.getValue());
+                for (var wEntry : cfg.waves.entrySet()) {
+                    int waveNum = wEntry.getKey();
+                    for (MobEntry me : wEntry.getValue().mobs.values()) {
+                        lines.add("WAVE_MOB;" + lvl + ";" + waveNum + ";" + me.preset().id + ";" + me.count() + ";" + me.mobLevel());
+                    }
                 }
             }
             Files.write(levelsFile, lines, StandardCharsets.UTF_8);
@@ -1174,18 +1328,27 @@ public final class MobArenaManager {
                 String[] parts = line.split(";");
                 if ("LEVEL".equals(parts[0]) && parts.length >= 3) {
                     int lvl = Integer.parseInt(parts[1]);
-                    int waves = Math.max(1, Integer.parseInt(parts[2]));
                     LevelConfig cfg = levels.computeIfAbsent(lvl, LevelConfig::new);
-                    cfg.wavesCount = waves;
+                    cfg.wavesCount = Math.max(1, Integer.parseInt(parts[2]));
                     if (parts.length >= 4) cfg.bossLevel = Boolean.parseBoolean(parts[3]);
+                } else if ("WAVE_MOB".equals(parts[0]) && parts.length >= 6) {
+                    int lvl = Integer.parseInt(parts[1]);
+                    int waveNum = Math.max(1, Integer.parseInt(parts[2]));
+                    MobPreset preset = MobPreset.fromKey(parts[3]);
+                    if (preset != null) {
+                        int count = Math.max(1, Integer.parseInt(parts[4]));
+                        int mobLvl = Math.max(1, Integer.parseInt(parts[5]));
+                        LevelConfig cfg = levels.computeIfAbsent(lvl, LevelConfig::new);
+                        cfg.wave(waveNum).mobs.put(preset.id, new MobEntry(preset, count, mobLvl));
+                    }
                 } else if ("MOB".equals(parts[0]) && parts.length >= 4) {
                     int lvl = Integer.parseInt(parts[1]);
-                    String rawType = parts[2].trim().toLowerCase(Locale.ROOT);
-                    if (!rawType.contains(":")) rawType = "minecraft:" + rawType;
-                    EntityType type = EntityType.fromKey(rawType);
-                    if (type != null) {
+                    MobPreset preset = MobPreset.fromKey(parts[2]);
+                    if (preset != null) {
                         int count = Math.max(1, Integer.parseInt(parts[3]));
-                        levels.computeIfAbsent(lvl, LevelConfig::new).mobs.put(type, count);
+                        int mobLvl = parts.length >= 5 ? Math.max(1, Integer.parseInt(parts[4])) : 1;
+                        LevelConfig cfg = levels.computeIfAbsent(lvl, LevelConfig::new);
+                        cfg.wave(1).mobs.put(preset.id, new MobEntry(preset, count, mobLvl));
                     }
                 }
             }
@@ -1202,30 +1365,14 @@ public final class MobArenaManager {
     }
 
     private int parseLevel(Player player, String raw) {
-        try {
-            int lvl = Integer.parseInt(raw);
-            return lvl > 0 ? lvl : -1;
-        } catch (NumberFormatException e) {
-            player.sendMessage(Component.text("Podaj numer levelu >= 1.", ACCENT_GOLD));
-            return -1;
-        }
-    }
-
-    private EntityType parseMob(Player player, String raw) {
-        String key = raw.trim().toLowerCase(Locale.ROOT);
-        if (!key.contains(":")) key = "minecraft:" + key;
-        EntityType type = EntityType.fromKey(key);
-        if (type == null) player.sendMessage(Component.text("Nieznany typ moba: " + raw, ACCENT_GOLD));
-        return type;
+        try { return Integer.parseInt(raw); }
+        catch (NumberFormatException e) { player.sendMessage(Component.text("Podaj liczbę >= 1.", ACCENT_GOLD)); return -1; }
     }
 
     private void handleLeaveCommand(Player player) {
         UUID uuid = player.getUuid();
         ActiveArena active = activeArenas.get(uuid);
-        if (active == null) {
-            player.sendMessage(Component.text("Nie jesteś obecnie na żadnej arenie.", TEXT_PRIMARY));
-            return;
-        }
+        if (active == null) { player.sendMessage(Component.text("Nie jesteś na arenie.", TEXT_PRIMARY)); return; }
         long now = System.currentTimeMillis();
         Long req = leaveConfirmations.get(uuid);
         if (req == null || (now - req) > LEAVE_CONFIRM_TIMEOUT_MS) {
@@ -1243,7 +1390,7 @@ public final class MobArenaManager {
     private void startArena(Player player, String schematicName, int level, boolean editMode) {
         Path file = resolveSchematicFile(schematicName);
         if (file == null || !Files.exists(file)) {
-            player.sendMessage(Component.text("Nie znaleziono schematu: " + schematicName, ACCENT_GOLD));
+            player.sendMessage(Component.text("Brak schematu: " + schematicName, ACCENT_GOLD));
             return;
         }
         cleanupArena(player.getUuid(), player);
@@ -1254,7 +1401,7 @@ public final class MobArenaManager {
         arenaInstance.setTime(6000);
         if (!editMode) protectedArenaInstances.add(arenaInstance.getUuid());
 
-        int sizeX = 11, sizeY = 3, sizeZ = 14;
+        int sizeX = 11, sizeZ = 14;
         List<int[]> placedBlocks = new ArrayList<>();
         try {
             int minY = 40;
@@ -1262,33 +1409,22 @@ public final class MobArenaManager {
                 if (line.isBlank()) continue;
                 if (line.startsWith("#SIZE;")) {
                     String[] s = line.split(";");
-                    if (s.length >= 4) {
-                        sizeX = Integer.parseInt(s[1]);
-                        sizeY = Integer.parseInt(s[2]);
-                        sizeZ = Integer.parseInt(s[3]);
-                    }
+                    if (s.length >= 4) { sizeX = Integer.parseInt(s[1]); sizeZ = Integer.parseInt(s[3]); }
                     continue;
                 }
                 String[] parts = line.split(";", 4);
                 if (parts.length < 4) continue;
-                int x = Integer.parseInt(parts[0]);
-                int y = minY + Integer.parseInt(parts[1]);
-                int z = Integer.parseInt(parts[2]);
+                int x = Integer.parseInt(parts[0]), y = minY + Integer.parseInt(parts[1]), z = Integer.parseInt(parts[2]);
                 Block block = deserializeBlock(parts[3]);
                 arenaInstance.setBlock(x, y, z, block);
                 if (!block.isAir()) placedBlocks.add(new int[]{x, y, z});
             }
-        } catch (Exception e) {
-            e.printStackTrace();
-            return;
-        }
+        } catch (Exception e) { e.printStackTrace(); return; }
 
         List<Pos> floorSpawns = collectFloorSpawns(arenaInstance, placedBlocks);
         LevelConfig cfg = levels.computeIfAbsent(level, LevelConfig::new);
         Party party = getOrCreateParty(player.getUuid());
-        Pos spawnOnArena = !floorSpawns.isEmpty()
-                ? floorSpawns.get(floorSpawns.size() / 2)
-                : new Pos(sizeX / 2.0 + 0.5, 42.0, sizeZ / 2.0 + 0.5);
+        Pos spawnOnArena = !floorSpawns.isEmpty() ? floorSpawns.get(floorSpawns.size() / 2) : new Pos(sizeX / 2.0 + 0.5, 42.0, sizeZ / 2.0 + 0.5);
 
         ActiveArena active = new ActiveArena(arenaInstance, schematicName, editMode, spawnOnArena, floorSpawns, level, cfg.bossLevel, cfg.wavesCount, party.members);
         active.previousGameModes.put(player.getUuid(), player.getGameMode() == GameMode.SPECTATOR ? GameMode.SURVIVAL : player.getGameMode());
@@ -1296,10 +1432,7 @@ public final class MobArenaManager {
 
         player.setInstance(arenaInstance, spawnOnArena).thenRun(() -> {
             refreshPlayerPermissionsAfterWorldSwitch(player);
-            if (!editMode) {
-                updateBossBar(player, active, 1);
-                scheduleWave(player, active, 1);
-            }
+            if (!editMode) { updateBossBar(player, active, 1); scheduleWave(player, active, 1); }
         });
     }
 
@@ -1325,33 +1458,25 @@ public final class MobArenaManager {
     private void createSchematicFromSelection(Player player, String name) {
         Selection sel = selections.get(player.getUuid());
         if (sel == null || sel.pos1() == null || sel.pos2() == null || sel.instance() == null) {
-            player.sendMessage(Component.text("Najpierw zaznacz POS1 i POS2 różdżką!", ACCENT_GOLD));
+            player.sendMessage(Component.text("Zaznacz POS1 i POS2 różdżką!", ACCENT_GOLD));
             return;
         }
         String cleanName = name.trim().replaceAll("[^a-zA-Z0-9_-]", "");
-        int minX = Math.min(sel.pos1().blockX(), sel.pos2().blockX());
-        int minY = Math.min(sel.pos1().blockY(), sel.pos2().blockY());
-        int minZ = Math.min(sel.pos1().blockZ(), sel.pos2().blockZ());
-        int maxX = Math.max(sel.pos1().blockX(), sel.pos2().blockX());
-        int maxY = Math.max(sel.pos1().blockY(), sel.pos2().blockY());
-        int maxZ = Math.max(sel.pos1().blockZ(), sel.pos2().blockZ());
-
+        int minX = Math.min(sel.pos1().blockX(), sel.pos2().blockX()), maxX = Math.max(sel.pos1().blockX(), sel.pos2().blockX());
+        int minY = Math.min(sel.pos1().blockY(), sel.pos2().blockY()), maxY = Math.max(sel.pos1().blockY(), sel.pos2().blockY());
+        int minZ = Math.min(sel.pos1().blockZ(), sel.pos2().blockZ()), maxZ = Math.max(sel.pos1().blockZ(), sel.pos2().blockZ());
         List<String> lines = new ArrayList<>();
         lines.add("#SIZE;" + (maxX - minX + 1) + ";" + (maxY - minY + 1) + ";" + (maxZ - minZ + 1));
-        for (int x = minX; x <= maxX; x++) {
-            for (int y = minY; y <= maxY; y++) {
+        for (int x = minX; x <= maxX; x++)
+            for (int y = minY; y <= maxY; y++)
                 for (int z = minZ; z <= maxZ; z++) {
                     Block b = sel.instance().getBlock(x, y, z);
                     if (!b.isAir()) lines.add((x - minX) + ";" + (y - minY) + ";" + (z - minZ) + ";" + serializeBlock(b));
                 }
-            }
-        }
         try {
             Files.write(schematicsDir.resolve(cleanName + ".schemtxt"), lines, StandardCharsets.UTF_8);
             player.sendMessage(Component.text("Zapisano schemat: " + cleanName, ACCENT_GOLD));
-        } catch (Exception e) {
-            e.printStackTrace();
-        }
+        } catch (Exception e) { e.printStackTrace(); }
     }
 
     private void saveEditedArena(Player player) {
@@ -1360,36 +1485,29 @@ public final class MobArenaManager {
         Path file = schematicsDir.resolve(active.schematicName + ".schemtxt");
         List<String> lines = new ArrayList<>();
         lines.add("#SIZE;64;64;64");
-        for (int x = -8; x < 64; x++) {
-            for (int y = 35; y < 104; y++) {
+        for (int x = -8; x < 64; x++)
+            for (int y = 35; y < 104; y++)
                 for (int z = -8; z < 64; z++) {
                     Block b = active.instance.getBlock(x, y, z);
                     if (!b.isAir()) lines.add(x + ";" + (y - 40) + ";" + z + ";" + serializeBlock(b));
                 }
-            }
-        }
         try {
             Files.write(file, lines, StandardCharsets.UTF_8);
             player.sendMessage(Component.text("Zapisano schemat " + active.schematicName, ACCENT_GOLD));
-        } catch (Exception e) {
-            e.printStackTrace();
-        }
+        } catch (Exception e) { e.printStackTrace(); }
     }
 
     private Path resolveSchematicFile(String rawName) {
         if (rawName == null || rawName.isBlank() || !Files.exists(schematicsDir)) return null;
         String target = rawName.trim().endsWith(".schemtxt")
-                ? rawName.trim().substring(0, rawName.trim().length() - ".schemtxt".length())
-                : rawName.trim();
+                ? rawName.trim().substring(0, rawName.trim().length() - ".schemtxt".length()) : rawName.trim();
         Path exact = schematicsDir.resolve(target + ".schemtxt");
         if (Files.exists(exact)) return exact;
         try (var stream = Files.list(schematicsDir)) {
             return stream.filter(Files::isRegularFile)
                     .filter(p -> p.getFileName().toString().toLowerCase(Locale.ROOT).endsWith(".schemtxt"))
                     .findFirst().orElse(null);
-        } catch (Exception e) {
-            return null;
-        }
+        } catch (Exception e) { return null; }
     }
 
     private void cleanupArena(UUID uuid, Player player) {
@@ -1397,7 +1515,10 @@ public final class MobArenaManager {
         if (removed == null) return;
         if (removed.waveTask != null) removed.waveTask.cancel();
         if (removed.respawnTask != null) removed.respawnTask.cancel();
-        if (player != null && player.isOnline()) player.hideBossBar(removed.bossBar);
+        if (player != null && player.isOnline()) {
+            player.hideBossBar(removed.bossBar);
+            syncPersistentCoinHud(player);
+        }
         clearMobs(removed);
         if (removed.instance != null) {
             protectedArenaInstances.remove(removed.instance.getUuid());
@@ -1408,15 +1529,11 @@ public final class MobArenaManager {
     private List<String> listSchematics() {
         if (!Files.exists(schematicsDir)) return List.of();
         try (var stream = Files.list(schematicsDir)) {
-            return stream.filter(Files::isRegularFile)
-                    .map(p -> p.getFileName().toString())
+            return stream.filter(Files::isRegularFile).map(p -> p.getFileName().toString())
                     .filter(n -> n.toLowerCase(Locale.ROOT).endsWith(".schemtxt"))
                     .map(n -> n.substring(0, n.length() - ".schemtxt".length()))
-                    .sorted(String.CASE_INSENSITIVE_ORDER)
-                    .toList();
-        } catch (Exception e) {
-            return List.of();
-        }
+                    .sorted(String.CASE_INSENSITIVE_ORDER).toList();
+        } catch (Exception e) { return List.of(); }
     }
 
     private boolean isWand(ItemStack stack) {
@@ -1427,7 +1544,7 @@ public final class MobArenaManager {
 
     private boolean checkAdmin(CommandSender sender) {
         if (permissions.hasPermission(sender, "*") || permissions.hasPermission(sender, "server.mobarena.admin")) return true;
-        sender.sendMessage(Component.text("Brak uprawnień!", ACCENT_GOLD));
+        sender.sendMessage(Component.text("Brak uprawnień!", ACCENT_RED));
         return false;
     }
 

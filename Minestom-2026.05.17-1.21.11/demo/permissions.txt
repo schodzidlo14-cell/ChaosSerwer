@@ -13,4 +13,6 @@ GPERM;admin;server.setwarp;true
 GPERM;admin;server.npc.admin;true
 GROUP;vip;default;
 USERGROUP;25348070-3527-3ee7-9050-66f778b76e9d;admin
+USERGROUP;48562033-f070-11f1-90bc-9c6b001f9d55;admin
 UPERM;25348070-3527-3ee7-9050-66f778b76e9d;*;true
+UPERM;48562033-f070-11f1-90bc-9c6b001f9d55;*;true
