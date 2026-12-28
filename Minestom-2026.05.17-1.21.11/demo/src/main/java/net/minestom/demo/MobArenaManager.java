@@ -85,7 +85,7 @@ public final class MobArenaManager {
 
     private static final Key HUD_FONT_KEY = Key.key("mobarena:hud");
     private static final String COIN_HUD_GLYPH = "\uE001";
-    private static final String NEG_LEFT_HUD = "\uF010\uF011\uF012\uF013";
+    private static final String NEG_LEFT_HUD = "\uF010\uF011\uF012\uF013\uF014";
     private static final String NEG_TO_COIN_SLOT = "\uF020";
 
     private static final String GUI_LOBBY_TITLE = "MobArena • Lobby";
@@ -260,6 +260,7 @@ public final class MobArenaManager {
     private final Map<UUID, Integer> carouselOffsets = new ConcurrentHashMap<>();
     private final Map<UUID, Long> leaveConfirmations = new ConcurrentHashMap<>();
     private final Map<UUID, Long> totalCoins = new ConcurrentHashMap<>();
+    private final Map<UUID, BossBar> spacerCoinBars = new ConcurrentHashMap<>();
     private final Map<UUID, BossBar> persistentCoinBars = new ConcurrentHashMap<>();
     private final Set<UUID> protectedArenaInstances = ConcurrentHashMap.newKeySet();
     private final Map<Integer, LevelConfig> levels = new ConcurrentSkipListMap<>();
@@ -312,24 +313,63 @@ public final class MobArenaManager {
         return whole + "," + tenth + suffix;
     }
 
+    private static String formatCoinSlots(long amount) {
+        if (amount < 0) {
+            return "-" + formatCoinSlots(Math.abs(amount));
+        }
+        if (amount < 1_000L) {
+            return String.format(Locale.ROOT, "%03d", amount);
+        }
+        return formatCompactCoins(amount);
+    }
+
     private static Component buildCoinHudComponent(long coins) {
         return Component.text(NEG_LEFT_HUD, NamedTextColor.WHITE).font(HUD_FONT_KEY)
                 .append(Component.text(COIN_HUD_GLYPH, NamedTextColor.WHITE).font(HUD_FONT_KEY))
                 .append(Component.text(NEG_TO_COIN_SLOT, NamedTextColor.WHITE).font(HUD_FONT_KEY))
-                .append(Component.text(formatCompactCoins(coins), NamedTextColor.WHITE, TextDecoration.BOLD));
+                .append(Component.text(formatCoinSlots(coins), NamedTextColor.WHITE));
     }
 
     public void registerPlayerHud(Player player) {
         long balance = totalCoins.getOrDefault(player.getUuid(), 0L);
+
+        BossBar spacer = spacerCoinBars.computeIfAbsent(player.getUuid(), id ->
+                BossBar.bossBar(Component.empty(), 0.0f, BossBar.Color.BLUE, BossBar.Overlay.PROGRESS));
+        spacer.progress(0.0f);
+
         BossBar bar = persistentCoinBars.computeIfAbsent(player.getUuid(), id ->
                 BossBar.bossBar(buildCoinHudComponent(balance), 1.0f, BossBar.Color.BLUE, BossBar.Overlay.NOTCHED_6));
         bar.name(buildCoinHudComponent(balance));
         bar.progress(1.0f);
-        player.showBossBar(bar);
+
+        ActiveArena active = activeArenas.get(player.getUuid());
+        showOrderedHud(player, active);
     }
 
     private void syncPersistentCoinHud(Player player) {
         registerPlayerHud(player);
+    }
+
+    private void showOrderedHud(Player player, ActiveArena activeOrNull) {
+        BossBar spacer = spacerCoinBars.get(player.getUuid());
+        BossBar coinBar = persistentCoinBars.get(player.getUuid());
+        if (coinBar == null) {
+            registerPlayerHud(player);
+            coinBar = persistentCoinBars.get(player.getUuid());
+            spacer = spacerCoinBars.get(player.getUuid());
+        }
+
+        if (activeOrNull != null && !activeOrNull.editMode) {
+            if (spacer != null) player.hideBossBar(spacer);
+            if (coinBar != null) player.hideBossBar(coinBar);
+            player.showBossBar(activeOrNull.bossBar); // #1
+            if (coinBar != null) player.showBossBar(coinBar); // #2
+        } else {
+            if (spacer != null) player.hideBossBar(spacer);
+            if (coinBar != null) player.hideBossBar(coinBar);
+            if (spacer != null) player.showBossBar(spacer); // #1 (niewidoczny slot)
+            if (coinBar != null) player.showBossBar(coinBar); // #2 (stałe miejsce)
+        }
     }
 
     private void grantArenaCoins(Player player, ActiveArena active, long amount, String reason) {
@@ -445,7 +485,10 @@ public final class MobArenaManager {
             leaveConfirmations.remove(uuid);
             pendingInvites.remove(uuid);
             openGuis.remove(uuid);
-            persistentCoinBars.remove(uuid);
+            BossBar spacer = spacerCoinBars.remove(uuid);
+            BossBar bar = persistentCoinBars.remove(uuid);
+            if (spacer != null) event.getPlayer().hideBossBar(spacer);
+            if (bar != null) event.getPlayer().hideBossBar(bar);
             removeFromParty(uuid);
             cleanupArena(uuid, event.getPlayer());
         });
@@ -1028,7 +1071,13 @@ public final class MobArenaManager {
     }
 
     private void updateBossBar(Player player, ActiveArena active, int totalWaveMobs) {
-        syncPersistentCoinHud(player);
+        long balance = totalCoins.getOrDefault(player.getUuid(), 0L);
+        BossBar coinBar = persistentCoinBars.get(player.getUuid());
+        if (coinBar != null) {
+            coinBar.name(buildCoinHudComponent(balance));
+            coinBar.progress(1.0f);
+        }
+
         int alive = active.mobs.size();
         float progress = totalWaveMobs <= 0 ? 0.0f : Math.max(0.0f, Math.min(1.0f, (float) alive / totalWaveMobs));
         String tag = active.bossLevel ? " [BOSS]" : "";
@@ -1036,7 +1085,8 @@ public final class MobArenaManager {
                 .append(Component.text("• Level " + active.level + tag + " • Fala " + active.currentWave + "/" + active.totalWaves + " • Życia " + active.lives + "/" + MAX_LIVES + " • Moby " + alive, TEXT_PRIMARY)));
         active.bossBar.progress(progress);
         active.bossBar.color(active.bossLevel ? BossBar.Color.RED : BossBar.Color.YELLOW);
-        player.showBossBar(active.bossBar);
+
+        showOrderedHud(player, active);
     }
 
     private void handlePlayerArenaDeath(Player player, ActiveArena active) {
@@ -1517,7 +1567,7 @@ public final class MobArenaManager {
         if (removed.respawnTask != null) removed.respawnTask.cancel();
         if (player != null && player.isOnline()) {
             player.hideBossBar(removed.bossBar);
-            syncPersistentCoinHud(player);
+            showOrderedHud(player, null);
         }
         clearMobs(removed);
         if (removed.instance != null) {
