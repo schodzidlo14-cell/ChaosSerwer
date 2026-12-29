@@ -2,6 +2,7 @@ package net.minestom.demo;
 
 import net.kyori.adventure.bossbar.BossBar;
 import net.kyori.adventure.key.Key;
+import net.kyori.adventure.sound.Sound;
 import net.kyori.adventure.text.Component;
 import net.kyori.adventure.text.format.NamedTextColor;
 import net.kyori.adventure.text.format.TextColor;
@@ -18,6 +19,7 @@ import net.minestom.server.component.DataComponents;
 import net.minestom.server.coordinate.Point;
 import net.minestom.server.coordinate.Pos;
 import net.minestom.server.coordinate.Vec;
+import net.minestom.server.entity.Entity;
 import net.minestom.server.entity.EntityCreature;
 import net.minestom.server.entity.EntityType;
 import net.minestom.server.entity.EquipmentSlot;
@@ -25,6 +27,8 @@ import net.minestom.server.entity.GameMode;
 import net.minestom.server.entity.Player;
 import net.minestom.server.entity.attribute.Attribute;
 import net.minestom.server.entity.damage.DamageType;
+import net.minestom.server.entity.metadata.display.BlockDisplayMeta;
+import net.minestom.server.entity.metadata.display.ItemDisplayMeta;
 import net.minestom.server.event.GlobalEventHandler;
 import net.minestom.server.event.entity.EntityDamageEvent;
 import net.minestom.server.event.inventory.InventoryClickEvent;
@@ -34,6 +38,7 @@ import net.minestom.server.event.player.PlayerBlockBreakEvent;
 import net.minestom.server.event.player.PlayerBlockInteractEvent;
 import net.minestom.server.event.player.PlayerBlockPlaceEvent;
 import net.minestom.server.event.player.PlayerDisconnectEvent;
+import net.minestom.server.event.player.PlayerEntityInteractEvent;
 import net.minestom.server.event.player.PlayerSpawnEvent;
 import net.minestom.server.instance.Instance;
 import net.minestom.server.instance.InstanceContainer;
@@ -43,13 +48,17 @@ import net.minestom.server.inventory.Inventory;
 import net.minestom.server.inventory.InventoryType;
 import net.minestom.server.item.ItemStack;
 import net.minestom.server.item.Material;
+import net.minestom.server.network.packet.server.play.ParticlePacket;
 import net.minestom.server.network.player.ResolvableProfile;
+import net.minestom.server.particle.Particle;
+import net.minestom.server.sound.SoundEvent;
 import net.minestom.server.timer.Task;
 import net.minestom.server.utils.time.TimeUnit;
 
 import java.nio.charset.StandardCharsets;
 import java.nio.file.Files;
 import java.nio.file.Path;
+import java.nio.file.StandardCopyOption;
 import java.time.Duration;
 import java.util.*;
 import java.util.concurrent.ConcurrentHashMap;
@@ -82,11 +91,19 @@ public final class MobArenaManager {
     private static final String MODEL_LEVEL_BOSS = "mobarena:level_boss";
     private static final String MODEL_PLAY_BUTTON = "mobarena:play_button";
     private static final String MODEL_SEARCH_LENS = "mobarena:search_lens";
+    private static final String MODEL_COIN = "mobarena:coin";
+
+    private static final double COIN_MAGNET_RANGE = 5.0;
+    private static final double COIN_PICKUP_RANGE = 1.15;
+    private static final double COIN_GRAVITY_PER_TICK = 0.042;
+    private static final long COIN_ANIM_DELAY_MS = 2_000L;
+    private static final int COIN_ANIM_DRAIN_TICKS = 30;
 
     private static final Key HUD_FONT_KEY = Key.key("mobarena:hud");
     private static final String COIN_HUD_GLYPH = "\uE001";
     private static final String NEG_LEFT_HUD = "\uF010\uF011\uF012\uF013\uF014";
     private static final String NEG_TO_COIN_SLOT = "\uF020";
+    private static final String NEG_BACK_DELTA = "\uF021";
 
     private static final String GUI_LOBBY_TITLE = "MobArena • Lobby";
     private static final String GUI_SELECT_LEVEL_TITLE = "MobArena • Wybór poziomu";
@@ -141,7 +158,51 @@ public final class MobArenaManager {
     }
 
     private record MobEntry(MobPreset preset, int count, int mobLevel) {}
+    private record RewardEntry(Material material, int amount) {}
     private record Selection(Instance instance, Point pos1, Point pos2) {}
+
+    private static final class CoinDrop {
+        final Entity display;
+        Pos pos;
+        Vec vel;
+        final long value;
+        int bouncesLeft;
+        int settleTicks;
+        boolean magnet;
+        int ageTicks;
+
+        CoinDrop(Entity display, Pos pos, Vec vel, long value, int bouncesLeft) {
+            this.display = display;
+            this.pos = pos;
+            this.vel = vel;
+            this.value = value;
+            this.bouncesLeft = bouncesLeft;
+        }
+    }
+
+    private static final class FloatingReward {
+        final Entity display;
+        final RewardEntry reward;
+        Pos pos;
+        Vec vel;
+        boolean launched = false;
+        int ageTicks = 0;
+
+        FloatingReward(Entity display, RewardEntry reward, Pos pos, Vec vel) {
+            this.display = display;
+            this.reward = reward;
+            this.pos = pos;
+            this.vel = vel;
+        }
+    }
+
+    private static final class CoinAnimState {
+        long pendingDelta = 0L;
+        long lastChangeMs = 0L;
+        boolean draining = false;
+        long drainStep = 1L;
+        int drainTicksLeft = 0;
+    }
 
     private static final class Party {
         final UUID leader;
@@ -177,6 +238,8 @@ public final class MobArenaManager {
         final Pos arenaCenter;
         final List<Pos> floorSpawns;
         final List<SpawnedMob> mobs = Collections.synchronizedList(new ArrayList<>());
+        final List<CoinDrop> coinDrops = Collections.synchronizedList(new ArrayList<>());
+        final List<FloatingReward> floatingRewards = Collections.synchronizedList(new ArrayList<>());
         final Map<UUID, Long> lastAttackMs = new ConcurrentHashMap<>();
         final Map<UUID, Long> resumeChaseAfterMs = new ConcurrentHashMap<>();
         final BossBar bossBar;
@@ -193,8 +256,17 @@ public final class MobArenaManager {
         boolean levelCompleted = false;
         boolean respawningPlayer = false;
         long spawnGraceUntilMs = 0L;
+
+        // Skrzynia nagrody na środku areny (baza z BARRIER)
+        boolean waitingForChest = false;
+        boolean chestTriggered = false;
+        Pos chestPos = null;
+        Entity chestBodyDisplay = null;
+        Entity chestLidDisplay = null;
+
         Task waveTask;
         Task respawnTask;
+        Task chestTask;
 
         ActiveArena(InstanceContainer instance, String schematicName, boolean editMode,
                     Pos arenaCenter, List<Pos> floorSpawns, int level, boolean bossLevel,
@@ -225,6 +297,10 @@ public final class MobArenaManager {
         final int level;
         boolean bossLevel = false;
         int wavesCount = 3;
+        double coinMultiplier = 1.0;
+        long chestMinCoins = 250L;
+        long chestMaxCoins = 350L;
+        final List<RewardEntry> rewards = new ArrayList<>();
         final Map<Integer, WaveConfig> waves = new ConcurrentSkipListMap<>();
 
         LevelConfig(int level) {
@@ -249,6 +325,7 @@ public final class MobArenaManager {
 
     private final Path schematicsDir;
     private final Path levelsFile;
+    private final Path profilesDir;
     private final PermissionManager permissions;
     private final SpawnWarpManager spawnWarpManager;
 
@@ -257,9 +334,11 @@ public final class MobArenaManager {
     private final Map<UUID, Party> partiesByPlayer = new ConcurrentHashMap<>();
     private final Map<UUID, UUID> pendingInvites = new ConcurrentHashMap<>();
     private final Map<UUID, Integer> unlockedLevels = new ConcurrentHashMap<>();
+    private final Map<UUID, Set<Integer>> completedLevels = new ConcurrentHashMap<>();
     private final Map<UUID, Integer> carouselOffsets = new ConcurrentHashMap<>();
     private final Map<UUID, Long> leaveConfirmations = new ConcurrentHashMap<>();
     private final Map<UUID, Long> totalCoins = new ConcurrentHashMap<>();
+    private final Map<UUID, CoinAnimState> coinAnims = new ConcurrentHashMap<>();
     private final Map<UUID, BossBar> spacerCoinBars = new ConcurrentHashMap<>();
     private final Map<UUID, BossBar> persistentCoinBars = new ConcurrentHashMap<>();
     private final Set<UUID> protectedArenaInstances = ConcurrentHashMap.newKeySet();
@@ -269,11 +348,14 @@ public final class MobArenaManager {
     public MobArenaManager(Path schematicsDir, PermissionManager permissions, SpawnWarpManager spawnWarpManager) {
         this.schematicsDir = schematicsDir.toAbsolutePath().normalize();
         Path parent = this.schematicsDir.getParent();
-        this.levelsFile = (parent != null ? parent : this.schematicsDir).resolve("mobarena_levels.txt");
+        Path baseDir = (parent != null ? parent : this.schematicsDir);
+        this.levelsFile = baseDir.resolve("mobarena_levels.txt");
+        this.profilesDir = baseDir.resolve("playerdata").resolve("profiles");
         this.permissions = permissions;
         this.spawnWarpManager = spawnWarpManager;
         try {
             Files.createDirectories(this.schematicsDir);
+            Files.createDirectories(this.profilesDir);
         } catch (Exception e) {
             e.printStackTrace();
         }
@@ -285,61 +367,145 @@ public final class MobArenaManager {
         startAiLoop();
     }
 
+    // --- Publiczne API pod zapis / sklep / inne systemy ---
+
+    public long getCoins(UUID uuid) {
+        CoinAnimState anim = coinAnims.get(uuid);
+        long pending = anim != null ? anim.pendingDelta : 0L;
+        return totalCoins.getOrDefault(uuid, 0L) + pending;
+    }
+
+    public Set<Integer> getCompletedLevels(UUID uuid) {
+        return completedLevels.getOrDefault(uuid, Set.of());
+    }
+
+    public boolean spendCoins(Player player, long amount) {
+        if (amount <= 0L) return true;
+        flushCoinAnimation(player.getUuid());
+        long cur = totalCoins.getOrDefault(player.getUuid(), 0L);
+        if (cur < amount) return false;
+        queueCoinDelta(player, null, -amount);
+        savePlayerProfile(player.getUuid());
+        return true;
+    }
+
+    public void saveAllProfiles() {
+        for (Player p : MinecraftServer.getConnectionManager().getOnlinePlayers()) {
+            flushCoinAnimation(p.getUuid());
+            savePlayerProfile(p.getUuid());
+        }
+    }
+
+    public void flushCoinAnimation(UUID uuid) {
+        CoinAnimState state = coinAnims.remove(uuid);
+        if (state != null && state.pendingDelta != 0L) {
+            totalCoins.merge(uuid, state.pendingDelta, Long::sum);
+        }
+    }
+
+    public void savePlayerProfile(UUID uuid) {
+        try {
+            Files.createDirectories(profilesDir);
+            long coins = totalCoins.getOrDefault(uuid, 0L);
+            int unlocked = getUnlockedLevel(uuid);
+            Set<Integer> done = completedLevels.getOrDefault(uuid, Set.of());
+            String doneCsv = done.stream().sorted().map(String::valueOf).reduce((a, b) -> a + "," + b).orElse("");
+
+            List<String> lines = List.of(
+                    "coins=" + coins,
+                    "unlocked=" + unlocked,
+                    "completed=" + doneCsv
+            );
+            Path target = profilesDir.resolve(uuid + ".profile");
+            Path tmp = profilesDir.resolve(uuid + ".profile.tmp");
+            Files.write(tmp, lines, StandardCharsets.UTF_8);
+            Files.move(tmp, target, StandardCopyOption.REPLACE_EXISTING, StandardCopyOption.ATOMIC_MOVE);
+        } catch (Exception e) {
+            e.printStackTrace();
+        }
+    }
+
+    public void loadPlayerProfile(UUID uuid) {
+        Path file = profilesDir.resolve(uuid + ".profile");
+        if (!Files.exists(file)) return;
+        try {
+            Set<Integer> done = ConcurrentHashMap.newKeySet();
+            for (String line : Files.readAllLines(file, StandardCharsets.UTF_8)) {
+                if (line.startsWith("coins=")) {
+                    totalCoins.put(uuid, Long.parseLong(line.substring("coins=".length()).trim()));
+                } else if (line.startsWith("unlocked=")) {
+                    unlockedLevels.put(uuid, Math.max(1, Integer.parseInt(line.substring("unlocked=".length()).trim())));
+                } else if (line.startsWith("completed=")) {
+                    String raw = line.substring("completed=".length()).trim();
+                    if (!raw.isEmpty()) {
+                        for (String part : raw.split(",")) {
+                            done.add(Integer.parseInt(part.trim()));
+                        }
+                    }
+                }
+            }
+            completedLevels.put(uuid, done);
+        } catch (Exception e) {
+            e.printStackTrace();
+        }
+    }
+
+    // --- HUD & formatowanie ---
+
     public static String formatCompactCoins(long amount) {
-        if (amount < 0) {
-            return "-" + formatCompactCoins(Math.abs(amount));
-        }
-        if (amount < 1_000L) {
-            return Long.toString(amount);
-        }
-        if (amount < 10_000L) {
-            return formatTruncatedUnit(amount, 1_000L, "k");
-        }
-        if (amount < 1_000_000L) {
-            return (amount / 1_000L) + "k";
-        }
-        if (amount < 10_000_000L) {
-            return formatTruncatedUnit(amount, 1_000_000L, "m");
-        }
+        if (amount < 0) return "-" + formatCompactCoins(Math.abs(amount));
+        if (amount < 1_000L) return Long.toString(amount);
+        if (amount < 10_000L) return formatTruncatedUnit(amount, 1_000L, "k");
+        if (amount < 1_000_000L) return (amount / 1_000L) + "k";
+        if (amount < 10_000_000L) return formatTruncatedUnit(amount, 1_000_000L, "m");
         return (amount / 1_000_000L) + "m";
     }
 
     private static String formatTruncatedUnit(long amount, long unit, String suffix) {
         long whole = amount / unit;
         long tenth = (amount % unit) / (unit / 10L);
-        if (tenth == 0L) {
-            return whole + suffix;
-        }
-        return whole + "," + tenth + suffix;
+        return tenth == 0L ? whole + suffix : whole + "," + tenth + suffix;
     }
 
     private static String formatCoinSlots(long amount) {
-        if (amount < 0) {
-            return "-" + formatCoinSlots(Math.abs(amount));
-        }
-        if (amount < 1_000L) {
-            return String.format(Locale.ROOT, "%03d", amount);
-        }
+        if (amount < 0) return "-" + formatCoinSlots(Math.abs(amount));
+        if (amount < 1_000L) return String.format(Locale.ROOT, "%03d", amount);
         return formatCompactCoins(amount);
     }
 
-    private static Component buildCoinHudComponent(long coins) {
-        return Component.text(NEG_LEFT_HUD, NamedTextColor.WHITE).font(HUD_FONT_KEY)
+    private static Component buildCoinHudComponent(long coins, long pendingDelta) {
+        Component base = Component.text(NEG_LEFT_HUD, NamedTextColor.WHITE).font(HUD_FONT_KEY)
                 .append(Component.text(COIN_HUD_GLYPH, NamedTextColor.WHITE).font(HUD_FONT_KEY))
                 .append(Component.text(NEG_TO_COIN_SLOT, NamedTextColor.WHITE).font(HUD_FONT_KEY))
                 .append(Component.text(formatCoinSlots(coins), NamedTextColor.WHITE));
+
+        if (pendingDelta == 0L) {
+            return base;
+        }
+
+        boolean positive = pendingDelta > 0L;
+        String deltaText = (positive ? "+" : "-") + formatCompactCoins(Math.abs(pendingDelta));
+        TextColor color = positive ? ACCENT_GREEN : ACCENT_RED;
+
+        return base
+                .append(Component.text("\u200A", NamedTextColor.WHITE).font(HUD_FONT_KEY))
+                .append(Component.text(deltaText, color, TextDecoration.BOLD))
+                .append(Component.text(NEG_BACK_DELTA, NamedTextColor.WHITE).font(HUD_FONT_KEY));
     }
 
     public void registerPlayerHud(Player player) {
+        loadPlayerProfile(player.getUuid());
         long balance = totalCoins.getOrDefault(player.getUuid(), 0L);
+        CoinAnimState anim = coinAnims.get(player.getUuid());
+        long pendingDelta = anim != null ? anim.pendingDelta : 0L;
 
         BossBar spacer = spacerCoinBars.computeIfAbsent(player.getUuid(), id ->
                 BossBar.bossBar(Component.empty(), 0.0f, BossBar.Color.BLUE, BossBar.Overlay.PROGRESS));
         spacer.progress(0.0f);
 
         BossBar bar = persistentCoinBars.computeIfAbsent(player.getUuid(), id ->
-                BossBar.bossBar(buildCoinHudComponent(balance), 1.0f, BossBar.Color.BLUE, BossBar.Overlay.NOTCHED_6));
-        bar.name(buildCoinHudComponent(balance));
+                BossBar.bossBar(buildCoinHudComponent(balance, pendingDelta), 1.0f, BossBar.Color.BLUE, BossBar.Overlay.NOTCHED_6));
+        bar.name(buildCoinHudComponent(balance, pendingDelta));
         bar.progress(1.0f);
 
         ActiveArena active = activeArenas.get(player.getUuid());
@@ -347,7 +513,17 @@ public final class MobArenaManager {
     }
 
     private void syncPersistentCoinHud(Player player) {
-        registerPlayerHud(player);
+        long balance = totalCoins.getOrDefault(player.getUuid(), 0L);
+        CoinAnimState anim = coinAnims.get(player.getUuid());
+        long pendingDelta = anim != null ? anim.pendingDelta : 0L;
+
+        BossBar bar = persistentCoinBars.get(player.getUuid());
+        if (bar == null) {
+            registerPlayerHud(player);
+            return;
+        }
+        bar.name(buildCoinHudComponent(balance, pendingDelta));
+        bar.progress(1.0f);
     }
 
     private void showOrderedHud(Player player, ActiveArena activeOrNull) {
@@ -359,30 +535,391 @@ public final class MobArenaManager {
             spacer = spacerCoinBars.get(player.getUuid());
         }
 
+        if (spacer != null) player.hideBossBar(spacer);
+        if (coinBar != null) player.hideBossBar(coinBar);
+
         if (activeOrNull != null && !activeOrNull.editMode) {
-            if (spacer != null) player.hideBossBar(spacer);
-            if (coinBar != null) player.hideBossBar(coinBar);
-            player.showBossBar(activeOrNull.bossBar); // #1
-            if (coinBar != null) player.showBossBar(coinBar); // #2
-        } else {
-            if (spacer != null) player.hideBossBar(spacer);
-            if (coinBar != null) player.hideBossBar(coinBar);
-            if (spacer != null) player.showBossBar(spacer); // #1 (niewidoczny slot)
-            if (coinBar != null) player.showBossBar(coinBar); // #2 (stałe miejsce)
+            player.showBossBar(activeOrNull.bossBar);
+        } else if (spacer != null) {
+            player.showBossBar(spacer);
+        }
+        if (coinBar != null) player.showBossBar(coinBar);
+    }
+
+    // --- Monety (ItemDisplay) + animacja +22 / -15 ---
+
+    private void spawnMobCoins(ActiveArena active, Pos origin, double levelMultiplier) {
+        int count = ThreadLocalRandom.current().nextInt(3, 5); // 3-4
+        List<Long> values = new ArrayList<>(count);
+        for (int i = 0; i < count; i++) {
+            long baseVal = ThreadLocalRandom.current().nextInt(2, 4); // 2-3
+            values.add(Math.max(1L, Math.round(baseVal * levelMultiplier)));
+        }
+        spawnCoinBurst(active, origin, values, 0.10, 0.22, 0.24, 0.38);
+    }
+
+    private void spawnExactChestCoins(ActiveArena active, Pos origin, long totalBudget) {
+        long clamped = Math.max(0L, totalBudget);
+        if (clamped == 0L) return;
+
+        int pieces = (int) Math.min(28L, Math.max(10L, clamped / 14L));
+        List<Long> chunks = new ArrayList<>(pieces);
+        long remaining = clamped;
+
+        for (int i = 0; i < pieces - 1; i++) {
+            long maxPart = Math.max(1L, remaining - (pieces - 1 - i));
+            long cap = Math.min(maxPart, Math.max(8L, clamped / 6L));
+            long part = ThreadLocalRandom.current().nextLong(1L, cap + 1L);
+            chunks.add(part);
+            remaining -= part;
+        }
+        chunks.add(remaining);
+        Collections.shuffle(chunks, ThreadLocalRandom.current());
+
+        spawnCoinBurst(active, origin, chunks, 0.18, 0.42, 0.45, 0.72);
+    }
+
+    private void spawnCoinBurst(ActiveArena active, Pos origin, List<Long> values,
+                                double minSpeed, double maxSpeed, double minVy, double maxVy) {
+        ItemStack coinItem = ItemStack.builder(Material.GOLD_NUGGET)
+                .set(DataComponents.ITEM_MODEL, MODEL_COIN)
+                .build();
+
+        for (long val : values) {
+            Entity display = new Entity(EntityType.ITEM_DISPLAY);
+            display.editEntityMeta(ItemDisplayMeta.class, meta -> {
+                meta.setItemStack(coinItem);
+                meta.setScale(new Vec(0.55, 0.55, 0.55));
+                meta.setTransformationInterpolationDuration(2);
+                meta.setPosRotInterpolationDuration(2);
+            });
+
+            double angle = ThreadLocalRandom.current().nextDouble(0, Math.PI * 2);
+            double speed = ThreadLocalRandom.current().nextDouble(minSpeed, maxSpeed);
+            double vy = ThreadLocalRandom.current().nextDouble(minVy, maxVy);
+            int bounces = ThreadLocalRandom.current().nextInt(1, 4); // 1-3
+
+            Pos start = origin.add(0, 0.65, 0);
+            display.setInstance(active.instance, start);
+            active.coinDrops.add(new CoinDrop(
+                    display,
+                    start,
+                    new Vec(Math.cos(angle) * speed, vy, Math.sin(angle) * speed),
+                    val,
+                    bounces
+            ));
         }
     }
 
-    private void grantArenaCoins(Player player, ActiveArena active, long amount, String reason) {
-        if (amount <= 0L) return;
-        active.coins += amount;
-        long bank = totalCoins.merge(player.getUuid(), amount, Long::sum);
-        syncPersistentCoinHud(player);
-        player.sendActionBar(Component.text("+" + formatCompactCoins(amount) + " coinów (" + reason + ") • Razem: " + formatCompactCoins(bank), NamedTextColor.WHITE));
+    private void tickCoinDrops(Player player, ActiveArena active) {
+        if (active.coinDrops.isEmpty()) return;
+
+        Pos playerPos = player.getPosition().add(0, 1.0, 0);
+        List<CoinDrop> toRemove = new ArrayList<>();
+
+        synchronized (active.coinDrops) {
+            for (CoinDrop drop : active.coinDrops) {
+                drop.ageTicks++;
+                if (drop.ageTicks > 20 * 30) {
+                    drop.display.remove();
+                    toRemove.add(drop);
+                    continue;
+                }
+
+                double dx = playerPos.x() - drop.pos.x();
+                double dy = playerPos.y() - drop.pos.y();
+                double dz = playerPos.z() - drop.pos.z();
+                double dist = Math.sqrt(dx * dx + dy * dy + dz * dz);
+
+                if (!drop.magnet && drop.ageTicks > 12 && drop.bouncesLeft <= 0 && drop.settleTicks >= 4 && dist <= COIN_MAGNET_RANGE) {
+                    drop.magnet = true;
+                }
+
+                if (drop.magnet) {
+                    double pull = Math.min(0.50, Math.max(0.18, 1.15 / Math.max(0.5, dist)));
+                    drop.pos = drop.pos.add((dx / dist) * pull, (dy / dist) * pull, (dz / dist) * pull);
+                    drop.display.teleport(drop.pos.withYaw((drop.ageTicks * 18f) % 360f));
+
+                    if (dist <= COIN_PICKUP_RANGE) {
+                        drop.display.remove();
+                        toRemove.add(drop);
+                        float pitch = 1.05f + ThreadLocalRandom.current().nextFloat() * 0.35f;
+                        player.playSound(Sound.sound(SoundEvent.ENTITY_EXPERIENCE_ORB_PICKUP, Sound.Source.PLAYER, 0.7f, pitch));
+                        queueCoinDelta(player, active, drop.value);
+                    }
+                    continue;
+                }
+
+                Vec nextVel = drop.vel.add(0, -COIN_GRAVITY_PER_TICK, 0);
+                Pos nextPos = drop.pos.add(nextVel);
+
+                Block below = active.instance.getBlock(nextPos.sub(0, 0.16, 0));
+                if (below.isSolid() && nextVel.y() < 0) {
+                    if (drop.bouncesLeft > 0) {
+                        drop.bouncesLeft--;
+                        nextVel = new Vec(nextVel.x() * 0.56, Math.abs(nextVel.y()) * 0.38, nextVel.z() * 0.56);
+                        nextPos = new Pos(nextPos.x(), Math.floor(nextPos.y()) + 0.18, nextPos.z());
+                    } else {
+                        nextVel = Vec.ZERO;
+                        nextPos = new Pos(nextPos.x(), Math.floor(nextPos.y()) + 0.16, nextPos.z());
+                        drop.settleTicks++;
+                    }
+                } else if (drop.bouncesLeft <= 0 && nextVel.lengthSquared() < 0.002) {
+                    drop.settleTicks++;
+                }
+
+                drop.vel = nextVel;
+                drop.pos = nextPos;
+                drop.display.teleport(drop.pos.withYaw((drop.ageTicks * 12f) % 360f));
+            }
+            active.coinDrops.removeAll(toRemove);
+        }
     }
+
+    public void queueCoinDelta(Player player, ActiveArena activeOrNull, long delta) {
+        if (delta == 0L) return;
+        CoinAnimState state = coinAnims.computeIfAbsent(player.getUuid(), id -> new CoinAnimState());
+        state.pendingDelta += delta;
+        state.lastChangeMs = System.currentTimeMillis();
+        state.draining = false;
+
+        if (activeOrNull != null && delta > 0) {
+            activeOrNull.coins += delta;
+        }
+        syncPersistentCoinHud(player);
+    }
+
+    private void tickCoinAnimations() {
+        long now = System.currentTimeMillis();
+        for (var entry : new ArrayList<>(coinAnims.entrySet())) {
+            UUID uuid = entry.getKey();
+            CoinAnimState state = entry.getValue();
+            if (state.pendingDelta == 0L) continue;
+
+            Player player = MinecraftServer.getConnectionManager().getOnlinePlayers().stream()
+                    .filter(p -> p.getUuid().equals(uuid)).findFirst().orElse(null);
+            if (player == null || !player.isOnline()) continue;
+
+            if (!state.draining) {
+                if (now - state.lastChangeMs >= COIN_ANIM_DELAY_MS) {
+                    state.draining = true;
+                    state.drainTicksLeft = COIN_ANIM_DRAIN_TICKS;
+                    long abs = Math.abs(state.pendingDelta);
+                    state.drainStep = Math.max(1L, (long) Math.ceil((double) abs / COIN_ANIM_DRAIN_TICKS));
+                } else {
+                    syncPersistentCoinHud(player);
+                }
+                continue;
+            }
+
+            long abs = Math.abs(state.pendingDelta);
+            long step = Math.min(abs, state.drainStep);
+            long signedStep = state.pendingDelta > 0 ? step : -step;
+
+            state.pendingDelta -= signedStep;
+            totalCoins.merge(uuid, signedStep, Long::sum);
+            syncPersistentCoinHud(player);
+
+            float pitch = signedStep > 0 ? 1.35f : 0.85f;
+            player.playSound(Sound.sound(SoundEvent.BLOCK_NOTE_BLOCK_HAT, Sound.Source.PLAYER, 0.25f, pitch));
+
+            if (state.pendingDelta == 0L) {
+                state.draining = false;
+                savePlayerProfile(uuid);
+            }
+        }
+    }
+
+    // --- Skrzynia nagrody na bazie BARRIER + lewitujące nagrody ---
+
+    private void spawnRewardChest(Player player, UUID uuid, ActiveArena active) {
+        active.waitingForChest = true;
+        active.chestTriggered = false;
+        Pos center = findSafeChestPos(active);
+        active.chestPos = center;
+
+        // Niewidoczny blok bazowy do klikania i kolizji
+        active.instance.setBlock(center, Block.BARRIER);
+
+        Entity body = new Entity(EntityType.BLOCK_DISPLAY);
+        body.editEntityMeta(BlockDisplayMeta.class, meta -> {
+            meta.setBlockState(Block.CHEST);
+            meta.setScale(new Vec(1.0, 0.56, 1.0));
+            meta.setPosRotInterpolationDuration(2);
+        });
+        body.setInstance(active.instance, center);
+
+        Entity lid = new Entity(EntityType.BLOCK_DISPLAY);
+        lid.editEntityMeta(BlockDisplayMeta.class, meta -> {
+            meta.setBlockState(Block.CHEST);
+            meta.setScale(new Vec(1.0, 0.26, 1.0));
+            meta.setTranslation(new Vec(0, 0.56, 0));
+            meta.setTransformationInterpolationDuration(6);
+            meta.setPosRotInterpolationDuration(2);
+        });
+        lid.setInstance(active.instance, center);
+
+        active.chestBodyDisplay = body;
+        active.chestLidDisplay = lid;
+
+        showTitle(player,
+                Component.text("SKRZYNIA NAGRODY", ACCENT_GOLD, TextDecoration.BOLD),
+                Component.text("Kliknij skrzynię na środku areny!", TEXT_PRIMARY),
+                3);
+    }
+
+    private Pos findSafeChestPos(ActiveArena active) {
+        Pos c = active.arenaCenter;
+        int x = c.blockX(), y = c.blockY(), z = c.blockZ();
+        for (int dy = -2; dy <= 2; dy++) {
+            if (!active.instance.getBlock(x, y + dy - 1, z).isAir() && active.instance.getBlock(x, y + dy, z).isAir()) {
+                return new Pos(x, y + dy, z);
+            }
+        }
+        return new Pos(x, y, z);
+    }
+
+    private void triggerChestOpening(Player player, UUID uuid, ActiveArena active) {
+        if (!active.waitingForChest || active.chestTriggered) return;
+        active.chestTriggered = true;
+
+        Pos chestPos = active.chestPos != null ? active.chestPos : active.arenaCenter;
+        LevelConfig cfg = levels.get(active.level);
+        long minCoins = cfg != null ? Math.max(0L, cfg.chestMinCoins) : 250L;
+        long maxCoins = cfg != null ? Math.max(minCoins, cfg.chestMaxCoins) : 350L;
+        long exactBudget = minCoins == maxCoins
+                ? minCoins
+                : ThreadLocalRandom.current().nextLong(minCoins, maxCoins + 1L);
+
+        final int[] tick = {0};
+
+        active.chestTask = MinecraftServer.getSchedulerManager().buildTask(() -> {
+            if (!activeArenas.containsKey(uuid) || !player.isOnline()) return;
+            tick[0]++;
+
+            if (tick[0] <= 24) {
+                double jx = ThreadLocalRandom.current().nextDouble(-0.06, 0.06);
+                double jz = ThreadLocalRandom.current().nextDouble(-0.06, 0.06);
+                Pos shaken = chestPos.add(jx, 0, jz);
+                if (active.chestBodyDisplay != null) active.chestBodyDisplay.teleport(shaken);
+                if (active.chestLidDisplay != null) active.chestLidDisplay.teleport(shaken);
+
+                if (tick[0] % 3 == 0) {
+                    spawnChestParticles(active.instance, chestPos.add(0.5, 0.8, 0.5));
+                    player.playSound(Sound.sound(SoundEvent.BLOCK_WOOD_HIT, Sound.Source.BLOCK, 0.7f, 0.8f + (tick[0] * 0.02f)));
+                }
+                return;
+            }
+
+            if (tick[0] == 25) {
+                if (active.chestLidDisplay != null) {
+                    active.chestLidDisplay.editEntityMeta(BlockDisplayMeta.class, meta -> {
+                        meta.setTranslation(new Vec(0, 0.92, -0.45));
+                    });
+                }
+                player.playSound(Sound.sound(SoundEvent.BLOCK_CHEST_OPEN, Sound.Source.BLOCK, 1.0f, 1.0f));
+                spawnChestParticles(active.instance, chestPos.add(0.5, 1.1, 0.5));
+
+                // Dokładna losowa suma monet z widełek [minCoins, maxCoins]
+                spawnExactChestCoins(active, chestPos.add(0.5, 1.0, 0.5), exactBudget);
+
+                // Nagrody itemowe lecą w górę nad skrzynię i lewitują
+                launchFloatingChestRewards(active, chestPos.add(0.5, 1.15, 0.5));
+                return;
+            }
+
+            if (tick[0] >= 120) {
+                if (active.chestTask != null) {
+                    active.chestTask.cancel();
+                    active.chestTask = null;
+                }
+                finishArenaAndReturnToSpawn(player, uuid, active);
+            }
+        }).repeat(1, TimeUnit.SERVER_TICK).schedule();
+    }
+
+    private void launchFloatingChestRewards(ActiveArena active, Pos origin) {
+        LevelConfig cfg = levels.get(active.level);
+        List<RewardEntry> rewards = (cfg != null && !cfg.rewards.isEmpty())
+                ? cfg.rewards
+                : List.of(new RewardEntry(Material.GOLD_INGOT, Math.min(16, 2 + active.level)));
+
+        int total = rewards.size();
+        for (int i = 0; i < total; i++) {
+            RewardEntry r = rewards.get(i);
+            double angle = (Math.PI * 2.0 * i) / Math.max(1, total);
+            double spread = total == 1 ? 0.0 : 1.15;
+            Pos hoverTarget = origin.add(Math.cos(angle) * spread, 1.25 + (i * 0.25), Math.sin(angle) * spread);
+
+            Entity display = new Entity(EntityType.ITEM_DISPLAY);
+            display.editEntityMeta(ItemDisplayMeta.class, meta -> {
+                meta.setItemStack(ItemStack.of(r.material(), Math.max(1, r.amount())));
+                meta.setScale(new Vec(0.75, 0.75, 0.75));
+                meta.setTransformationInterpolationDuration(4);
+                meta.setPosRotInterpolationDuration(4);
+            });
+            display.setInstance(active.instance, origin);
+
+            active.floatingRewards.add(new FloatingReward(
+                    display,
+                    r,
+                    origin,
+                    new Vec((hoverTarget.x() - origin.x()) * 0.12, 0.45, (hoverTarget.z() - origin.z()) * 0.12)
+            ));
+        }
+    }
+
+    private void tickFloatingRewards(Player player, ActiveArena active) {
+        if (active.floatingRewards.isEmpty()) return;
+
+        Pos chestTop = (active.chestPos != null ? active.chestPos : active.arenaCenter).add(0.5, 2.35, 0.5);
+        Pos pPos = player.getPosition().add(0, 1.0, 0);
+        List<FloatingReward> collected = new ArrayList<>();
+
+        synchronized (active.floatingRewards) {
+            int idx = 0;
+            for (FloatingReward fr : active.floatingRewards) {
+                fr.ageTicks++;
+                double angle = (Math.PI * 2.0 * idx) / Math.max(1, active.floatingRewards.size()) + (fr.ageTicks * 0.04);
+                double radius = active.floatingRewards.size() == 1 ? 0.0 : 1.1;
+                double bob = Math.sin(fr.ageTicks * 0.14 + idx) * 0.16;
+                Pos target = chestTop.add(Math.cos(angle) * radius, bob + (idx * 0.22), Math.sin(angle) * radius);
+
+                fr.pos = fr.pos.add(target.sub(fr.pos).mul(0.14));
+                fr.display.teleport(fr.pos.withYaw((fr.ageTicks * 6f) % 360f));
+
+                if (fr.ageTicks > 25 && fr.pos.distance(pPos) <= 1.8) {
+                    player.getInventory().addItemStack(ItemStack.of(fr.reward.material(), Math.max(1, fr.reward.amount())));
+                    player.playSound(Sound.sound(SoundEvent.ENTITY_PLAYER_LEVELUP, Sound.Source.PLAYER, 0.65f, 1.4f));
+                    fr.display.remove();
+                    collected.add(fr);
+                }
+                idx++;
+            }
+            active.floatingRewards.removeAll(collected);
+        }
+    }
+
+    private void spawnChestParticles(InstanceContainer instance, Pos pos) {
+        ParticlePacket pkt = new ParticlePacket(
+                Particle.END_ROD,
+                pos.x(), pos.y(), pos.z(),
+                0.45f, 0.45f, 0.45f,
+                0.04f,
+                16
+        );
+        instance.sendGroupedPacket(pkt);
+    }
+
+    // --- Defaulty i zapis leveli ---
 
     private void initDefaultLevels() {
         LevelConfig l1 = new LevelConfig(1);
         l1.wavesCount = 2;
+        l1.coinMultiplier = 1.0;
+        l1.chestMinCoins = 250L;
+        l1.chestMaxCoins = 350L;
+        l1.rewards.add(new RewardEntry(Material.GOLD_INGOT, 4));
         l1.wave(1).mobs.put(MobPreset.HUSK.id, new MobEntry(MobPreset.HUSK, 3, 1));
         l1.wave(1).mobs.put(MobPreset.ZOMBIE.id, new MobEntry(MobPreset.ZOMBIE, 3, 1));
         l1.wave(2).mobs.put(MobPreset.HUSK.id, new MobEntry(MobPreset.HUSK, 2, 2));
@@ -391,6 +928,10 @@ public final class MobArenaManager {
 
         LevelConfig l2 = new LevelConfig(2);
         l2.wavesCount = 3;
+        l2.coinMultiplier = 1.25;
+        l2.chestMinCoins = 350L;
+        l2.chestMaxCoins = 500L;
+        l2.rewards.add(new RewardEntry(Material.GOLD_INGOT, 6));
         l2.wave(1).mobs.put(MobPreset.SKELETON_WARRIOR.id, new MobEntry(MobPreset.SKELETON_WARRIOR, 3, 2));
         l2.wave(2).mobs.put(MobPreset.SKELETON_ARCHER.id, new MobEntry(MobPreset.SKELETON_ARCHER, 3, 2));
         l2.wave(3).mobs.put(MobPreset.PHANTOM_SPECTER.id, new MobEntry(MobPreset.PHANTOM_SPECTER, 2, 2));
@@ -399,10 +940,16 @@ public final class MobArenaManager {
         LevelConfig b3 = new LevelConfig(3);
         b3.bossLevel = true;
         b3.wavesCount = 2;
+        b3.coinMultiplier = 1.5;
+        b3.chestMinCoins = 500L;
+        b3.chestMaxCoins = 750L;
+        b3.rewards.add(new RewardEntry(Material.DIAMOND, 2));
         b3.wave(1).mobs.put(MobPreset.SKELETON_WARRIOR.id, new MobEntry(MobPreset.SKELETON_WARRIOR, 4, 3));
         b3.wave(2).mobs.put(MobPreset.WITHER_BOSS.id, new MobEntry(MobPreset.WITHER_BOSS, 1, 3));
         levels.put(3, b3);
     }
+
+    // --- Eventy ---
 
     public void registerListeners(GlobalEventHandler events) {
         events.addListener(PlayerSpawnEvent.class, event -> registerPlayerHud(event.getPlayer()));
@@ -434,6 +981,29 @@ public final class MobArenaManager {
                 player.sendMessage(Component.text("• ", ACCENT_GOLD)
                         .append(Component.text("POS2: ", TEXT_PRIMARY))
                         .append(Component.text(pt.blockX() + ", " + pt.blockY() + ", " + pt.blockZ(), ACCENT_GOLD)));
+                return;
+            }
+
+            ActiveArena active = activeArenas.get(player.getUuid());
+            if (active != null && !active.editMode && active.waitingForChest && active.chestPos != null) {
+                Point clicked = event.getBlockPosition();
+                if (clicked.blockX() == active.chestPos.blockX()
+                        && clicked.blockY() == active.chestPos.blockY()
+                        && clicked.blockZ() == active.chestPos.blockZ()) {
+                    event.setCancelled(true);
+                    triggerChestOpening(player, player.getUuid(), active);
+                }
+            }
+        });
+
+        events.addListener(PlayerEntityInteractEvent.class, event -> {
+            Player player = event.getPlayer();
+            ActiveArena active = activeArenas.get(player.getUuid());
+            if (active != null && !active.editMode && active.waitingForChest) {
+                Entity target = event.getTarget();
+                if (target == active.chestBodyDisplay || target == active.chestLidDisplay) {
+                    triggerChestOpening(player, player.getUuid(), active);
+                }
             }
         });
 
@@ -474,29 +1044,32 @@ public final class MobArenaManager {
             }
         });
 
-        events.addListener(InventoryClickEvent.class, event -> {
-            // Blokada wyjmowania realizowana w InventoryPreClickEvent
-        });
-
+        events.addListener(InventoryClickEvent.class, event -> {});
         events.addListener(InventoryCloseEvent.class, event -> openGuis.remove(event.getPlayer().getUuid()));
 
         events.addListener(PlayerDisconnectEvent.class, event -> {
-            UUID uuid = event.getPlayer().getUuid();
+            Player player = event.getPlayer();
+            UUID uuid = player.getUuid();
             leaveConfirmations.remove(uuid);
             pendingInvites.remove(uuid);
             openGuis.remove(uuid);
+            flushCoinAnimation(uuid);
+            savePlayerProfile(uuid);
+
             BossBar spacer = spacerCoinBars.remove(uuid);
             BossBar bar = persistentCoinBars.remove(uuid);
-            if (spacer != null) event.getPlayer().hideBossBar(spacer);
-            if (bar != null) event.getPlayer().hideBossBar(bar);
+            if (spacer != null) player.hideBossBar(spacer);
+            if (bar != null) player.hideBossBar(bar);
             removeFromParty(uuid);
-            cleanupArena(uuid, event.getPlayer());
+            cleanupArena(uuid, player);
         });
     }
 
     private boolean isProtectedArenaInstance(Instance instance) {
         return instance != null && protectedArenaInstances.contains(instance.getUuid());
     }
+
+    // --- Komendy ---
 
     public void registerCommand() {
         var subArg = ArgumentType.String("sub").setSuggestionCallback((sender, ctx, suggestion) -> {
@@ -542,21 +1115,15 @@ public final class MobArenaManager {
         });
 
         var countArg = ArgumentType.Integer("count").setSuggestionCallback((sender, ctx, suggestion) -> {
-            for (int c : List.of(0, 1, 2, 3, 4, 5, 8)) {
-                suggestion.addEntry(new SuggestionEntry(String.valueOf(c)));
-            }
+            for (int c : List.of(0, 1, 2, 3, 4, 5, 8)) suggestion.addEntry(new SuggestionEntry(String.valueOf(c)));
         });
 
         var mobLevelArg = ArgumentType.Integer("mobLevel").setSuggestionCallback((sender, ctx, suggestion) -> {
-            for (int l = 1; l <= 5; l++) {
-                suggestion.addEntry(new SuggestionEntry(String.valueOf(l), Component.text("Mob Lvl " + l)));
-            }
+            for (int l = 1; l <= 5; l++) suggestion.addEntry(new SuggestionEntry(String.valueOf(l), Component.text("Mob Lvl " + l)));
         });
 
         var waveArg = ArgumentType.Integer("wave").setSuggestionCallback((sender, ctx, suggestion) -> {
-            for (int w = 1; w <= 6; w++) {
-                suggestion.addEntry(new SuggestionEntry(String.valueOf(w), Component.text("Fala " + w)));
-            }
+            for (int w = 1; w <= 6; w++) suggestion.addEntry(new SuggestionEntry(String.valueOf(w), Component.text("Fala " + w)));
         });
 
         Command cmd = new Command("mobarena", "ma");
@@ -710,6 +1277,8 @@ public final class MobArenaManager {
         MinecraftServer.getCommandManager().register(teamJoin);
     }
 
+    // --- Drużyna i GUI ---
+
     private void sendTeamInviteNotification(Player leader, Player target) {
         target.sendNotification(new Notification(
                 Component.text("Zaproszenie: " + leader.getUsername(), ACCENT_GOLD, TextDecoration.BOLD),
@@ -746,6 +1315,9 @@ public final class MobArenaManager {
         List<Component> lore = new ArrayList<>();
         lore.add(Component.text(isBoss ? "Typ: BOSS" : "Typ: Standard", ACCENT_GOLD));
         lore.add(Component.text("Fale: " + cfg.wavesCount, TEXT_PRIMARY));
+        lore.add(Component.text("Mnożnik monet: x" + String.format(Locale.US, "%.2f", cfg.coinMultiplier), ACCENT_GREEN));
+        lore.add(Component.text("Skrzynia: " + cfg.chestMinCoins + "-" + cfg.chestMaxCoins, ACCENT_GOLD));
+        lore.add(Component.text("Nagrody: " + cfg.rewards.size(), TEXT_MUTED));
         if (locked) lore.add(Component.text("Zablokowany", ACCENT_RED));
         else if (selected) lore.add(Component.text("Wybrany poziom", ACCENT_GREEN, TextDecoration.BOLD));
         else lore.add(Component.text("Kliknij, aby wybrać", TEXT_MUTED));
@@ -753,9 +1325,7 @@ public final class MobArenaManager {
         ItemStack.Builder builder = ItemStack.builder(mat)
                 .customName(Component.text("Level " + lvl + (isBoss ? " [BOSS]" : ""), ACCENT_GOLD, TextDecoration.BOLD))
                 .lore(lore);
-        if (!locked) {
-            builder.set(DataComponents.ITEM_MODEL, modelId);
-        }
+        if (!locked) builder.set(DataComponents.ITEM_MODEL, modelId);
         return builder.build();
     }
 
@@ -764,8 +1334,7 @@ public final class MobArenaManager {
         ItemStack accent = ItemStack.builder(Material.GRAY_STAINED_GLASS_PANE).customName(Component.text(" ")).build();
         int size = inv.getSize();
         for (int i = 0; i < size; i++) {
-            int row = i / 9;
-            int col = i % 9;
+            int row = i / 9, col = i % 9;
             if (row == 0 || row == (size / 9) - 1) inv.setItemStack(i, (col == 0 || col == 8) ? accent : outer);
             else if (col == 0 || col == 8) inv.setItemStack(i, accent);
         }
@@ -817,6 +1386,8 @@ public final class MobArenaManager {
                     .customName(Component.text("Start", ACCENT_GREEN, TextDecoration.BOLD))
                     .lore(List.of(
                             Component.text("Poziom: " + selectedLevel + (selectedCfg.bossLevel ? " [BOSS]" : ""), TEXT_PRIMARY),
+                            Component.text("Mnożnik monet: x" + String.format(Locale.US, "%.2f", selectedCfg.coinMultiplier), ACCENT_GOLD),
+                            Component.text("Skrzynia: " + selectedCfg.chestMinCoins + "-" + selectedCfg.chestMaxCoins, ACCENT_GREEN),
                             Component.text("Mnożnik HP: x" + String.format(Locale.US, "%.2f", hpMultiplierForParty(party)), TEXT_MUTED)
                     ))
                     .build());
@@ -844,10 +1415,7 @@ public final class MobArenaManager {
         boolean isLeader = party.leader.equals(player.getUuid());
 
         for (int levelSlot : LOBBY_LEVEL_SLOTS) {
-            if (slot == levelSlot) {
-                openSelectLevelGui(player, 0);
-                return;
-            }
+            if (slot == levelSlot) { openSelectLevelGui(player, 0); return; }
         }
         if (slot == LOBBY_START_SLOT) {
             if (!isLeader) {
@@ -867,10 +1435,7 @@ public final class MobArenaManager {
         }
         for (int memberSlot : LOBBY_MEMBER_SLOTS) {
             if (slot == memberSlot) {
-                if (!isLeader) {
-                    player.sendMessage(Component.text("Tylko właściciel może zapraszać.", ACCENT_GOLD));
-                    return;
-                }
+                if (!isLeader) { player.sendMessage(Component.text("Tylko właściciel może zapraszać.", ACCENT_GOLD)); return; }
                 openInviteGui(player);
                 return;
             }
@@ -974,8 +1539,7 @@ public final class MobArenaManager {
             MobEntry entry = wc.mobs.get(p.id);
             int count = entry != null ? entry.count() : 0;
             int mobLvl = entry != null ? entry.mobLevel() : 1;
-            int slot = mobEditSlot(i);
-            inv.setItemStack(slot, ItemStack.builder(p.icon)
+            inv.setItemStack(mobEditSlot(i), ItemStack.builder(p.icon)
                     .amount(Math.max(1, Math.min(64, count == 0 ? 1 : count)))
                     .customName(Component.text(p.label + " x" + count + " [Lvl " + mobLvl + "]", ACCENT_GOLD))
                     .lore(List.of(
@@ -985,18 +1549,28 @@ public final class MobArenaManager {
                     )).build());
         }
 
-        inv.setItemStack(18, ItemStack.builder(Material.ARROW)
-                .customName(Component.text("← Poprzednia fala", ACCENT_GOLD)).build());
-        inv.setItemStack(26, ItemStack.builder(Material.ARROW)
-                .customName(Component.text("Następna fala →", ACCENT_GOLD)).build());
+        inv.setItemStack(18, ItemStack.builder(Material.ARROW).customName(Component.text("← Poprzednia fala", ACCENT_GOLD)).build());
+        inv.setItemStack(26, ItemStack.builder(Material.ARROW).customName(Component.text("Następna fala →", ACCENT_GOLD)).build());
 
         inv.setItemStack(30, ItemStack.builder(cfg.bossLevel ? Material.WITHER_SKELETON_SKULL : Material.SKELETON_SKULL)
                 .set(DataComponents.ITEM_MODEL, cfg.bossLevel ? MODEL_LEVEL_BOSS : MODEL_LEVEL_SKULL)
                 .customName(Component.text("Typ: " + (cfg.bossLevel ? "BOSS" : "ZWYKŁY"), ACCENT_GOLD, TextDecoration.BOLD)).build());
+
+        inv.setItemStack(31, ItemStack.builder(Material.GOLD_INGOT)
+                .customName(Component.text("Mnożnik monet: x" + String.format(Locale.US, "%.2f", cfg.coinMultiplier), ACCENT_GREEN, TextDecoration.BOLD))
+                .lore(List.of(Component.text("Klik: +0.25 (cykl 0.50 -> 2.50)", TEXT_MUTED))).build());
+
         inv.setItemStack(32, ItemStack.builder(Material.CLOCK)
                 .customName(Component.text("Dodaj falę (obecnie " + cfg.wavesCount + ")", ACCENT_GOLD)).build());
-        inv.setItemStack(49, ItemStack.builder(Material.BARRIER)
-                .customName(Component.text("Zamknij", TEXT_PRIMARY)).build());
+
+        inv.setItemStack(33, ItemStack.builder(Material.CHEST)
+                .customName(Component.text("Skrzynia: " + cfg.chestMinCoins + "-" + cfg.chestMaxCoins + " (" + cfg.rewards.size() + " itemów)", ACCENT_GOLD, TextDecoration.BOLD))
+                .lore(List.of(
+                        Component.text("Klik: dodaj nagrodę (z ręki lub preset)", TEXT_MUTED),
+                        Component.text("W pliku możesz zmienić CHEST_COINS;lvl;min;max", TEXT_MUTED)
+                )).build());
+
+        inv.setItemStack(49, ItemStack.builder(Material.BARRIER).customName(Component.text("Zamknij", TEXT_PRIMARY)).build());
 
         openGuis.put(player.getUuid(), new GuiSession(GuiMode.EDIT_LEVEL, level, clampedWave));
         player.openInventory(inv);
@@ -1005,18 +1579,17 @@ public final class MobArenaManager {
     private void handleEditLevelGuiClick(Player player, int level, int wave, int slot) {
         LevelConfig cfg = levels.computeIfAbsent(level, LevelConfig::new);
         if (slot == 49) { player.closeInventory(); return; }
-        if (slot == 18) {
-            int prev = wave > 1 ? wave - 1 : cfg.wavesCount;
-            openEditLevelGui(player, level, prev);
-            return;
-        }
-        if (slot == 26) {
-            int next = wave < cfg.wavesCount ? wave + 1 : 1;
-            openEditLevelGui(player, level, next);
-            return;
-        }
+        if (slot == 18) { openEditLevelGui(player, level, wave > 1 ? wave - 1 : cfg.wavesCount); return; }
+        if (slot == 26) { openEditLevelGui(player, level, wave < cfg.wavesCount ? wave + 1 : 1); return; }
         if (slot == 30) {
             cfg.bossLevel = !cfg.bossLevel;
+            saveLevels();
+            openEditLevelGui(player, level, wave);
+            return;
+        }
+        if (slot == 31) {
+            cfg.coinMultiplier += 0.25;
+            if (cfg.coinMultiplier > 2.50) cfg.coinMultiplier = 0.50;
             saveLevels();
             openEditLevelGui(player, level, wave);
             return;
@@ -1028,6 +1601,21 @@ public final class MobArenaManager {
             openEditLevelGui(player, level, cfg.wavesCount);
             return;
         }
+        if (slot == 33) {
+            ItemStack hand = player.getItemInMainHand();
+            if (hand != null && !hand.isAir()) {
+                cfg.rewards.add(new RewardEntry(hand.material(), Math.max(1, hand.amount())));
+                player.sendMessage(Component.text("Dodano nagrodę ze skrzyni: " + hand.material().key().asString() + " x" + hand.amount(), ACCENT_GREEN));
+            } else {
+                Material[] pool = {Material.GOLD_INGOT, Material.EMERALD, Material.DIAMOND, Material.EXPERIENCE_BOTTLE};
+                Material pick = pool[cfg.rewards.size() % pool.length];
+                cfg.rewards.add(new RewardEntry(pick, 3));
+                player.sendMessage(Component.text("Dodano nagrodę: " + pick.key().asString() + " x3", ACCENT_GOLD));
+            }
+            saveLevels();
+            openEditLevelGui(player, level, wave);
+            return;
+        }
 
         MobPreset[] presets = MobPreset.values();
         for (int i = 0; i < presets.length; i++) {
@@ -1037,12 +1625,8 @@ public final class MobArenaManager {
                 MobEntry cur = wc.mobs.get(p.id);
                 int count = cur != null ? cur.count() : 0;
                 int mobLvl = cur != null ? cur.mobLevel() : 1;
-                if (count < 8) {
-                    count++;
-                } else {
-                    count = 0;
-                    mobLvl = (mobLvl % 5) + 1;
-                }
+                if (count < 8) count++;
+                else { count = 0; mobLvl = (mobLvl % 5) + 1; }
                 if (count == 0) wc.mobs.remove(p.id);
                 else wc.mobs.put(p.id, new MobEntry(p, count, mobLvl));
                 saveLevels();
@@ -1051,6 +1635,8 @@ public final class MobArenaManager {
             }
         }
     }
+
+    // --- Walka, fale, AI ---
 
     private double scaledMobHp(MobPreset preset, int mobLevel) {
         return preset.baseHp + (Math.max(1, mobLevel) - 1) * 10.0;
@@ -1071,13 +1657,7 @@ public final class MobArenaManager {
     }
 
     private void updateBossBar(Player player, ActiveArena active, int totalWaveMobs) {
-        long balance = totalCoins.getOrDefault(player.getUuid(), 0L);
-        BossBar coinBar = persistentCoinBars.get(player.getUuid());
-        if (coinBar != null) {
-            coinBar.name(buildCoinHudComponent(balance));
-            coinBar.progress(1.0f);
-        }
-
+        syncPersistentCoinHud(player);
         int alive = active.mobs.size();
         float progress = totalWaveMobs <= 0 ? 0.0f : Math.max(0.0f, Math.min(1.0f, (float) alive / totalWaveMobs));
         String tag = active.bossLevel ? " [BOSS]" : "";
@@ -1085,7 +1665,6 @@ public final class MobArenaManager {
                 .append(Component.text("• Level " + active.level + tag + " • Fala " + active.currentWave + "/" + active.totalWaves + " • Życia " + active.lives + "/" + MAX_LIVES + " • Moby " + alive, TEXT_PRIMARY)));
         active.bossBar.progress(progress);
         active.bossBar.color(active.bossLevel ? BossBar.Color.RED : BossBar.Color.YELLOW);
-
         showOrderedHud(player, active);
     }
 
@@ -1115,6 +1694,8 @@ public final class MobArenaManager {
                     spawnWarpManager.teleportToSpawnInstant(player);
                     refreshPlayerPermissionsAfterWorldSwitch(player);
                 }
+                flushCoinAnimation(uuid);
+                savePlayerProfile(uuid);
                 cleanupArena(uuid, player);
             }).delay(Duration.ofSeconds(SPECTATOR_RESPAWN_SECONDS)).schedule();
             return;
@@ -1204,14 +1785,19 @@ public final class MobArenaManager {
         active.waveInProgress = false;
         active.waveSpawning = false;
 
-        long levelReward = active.level * 120L + (active.bossLevel ? 250L : 0L);
-        grantArenaCoins(player, active, levelReward, "ukończenie levelu");
-
         int currentUnlock = getUnlockedLevel(uuid);
         if (active.level >= currentUnlock) unlockedLevels.put(uuid, active.level + 1);
+        completedLevels.computeIfAbsent(uuid, k -> ConcurrentHashMap.newKeySet()).add(active.level);
+        savePlayerProfile(uuid);
+
         Party party = partiesByPlayer.get(uuid);
         if (party != null && party.leader.equals(uuid)) party.selectedLevel = null;
 
+        // Brak natywnego przelewu za level — cała pula monet wylatuje ze skrzyni po jej otwarciu
+        spawnRewardChest(player, uuid, active);
+    }
+
+    private void finishArenaAndReturnToSpawn(Player player, UUID uuid, ActiveArena active) {
         showTitle(player, Component.text("UKOŃCZONO", ACCENT_GREEN, TextDecoration.BOLD), Component.text("Level " + active.level, TEXT_PRIMARY), 3);
         MinecraftServer.getSchedulerManager().buildTask(() -> {
             if (player.isOnline()) {
@@ -1219,21 +1805,30 @@ public final class MobArenaManager {
                 spawnWarpManager.teleportToSpawnInstant(player);
                 refreshPlayerPermissionsAfterWorldSwitch(player);
             }
+            flushCoinAnimation(uuid);
+            savePlayerProfile(uuid);
             cleanupArena(uuid, player);
-        }).delay(Duration.ofSeconds(2)).schedule();
+        }).delay(Duration.ofSeconds(1)).schedule();
     }
 
     private void startAiLoop() {
         MinecraftServer.getSchedulerManager().buildTask(() -> {
+            tickCoinAnimations();
+
             long now = System.currentTimeMillis();
             for (var entry : new ArrayList<>(activeArenas.entrySet())) {
                 UUID uuid = entry.getKey();
                 ActiveArena active = entry.getValue();
-                if (active.editMode || active.levelCompleted || active.respawningPlayer) continue;
+                if (active.editMode) continue;
 
                 Player player = MinecraftServer.getConnectionManager().getOnlinePlayers().stream()
                         .filter(p -> p.getUuid().equals(uuid)).findFirst().orElse(null);
                 if (player == null || !player.isOnline() || !Objects.equals(player.getInstance(), active.instance)) continue;
+
+                tickCoinDrops(player, active);
+                tickFloatingRewards(player, active);
+
+                if (active.levelCompleted || active.respawningPlayer || active.waitingForChest) continue;
 
                 if (player.getPosition().y() < VOID_Y_THRESHOLD) {
                     player.setVelocity(Vec.ZERO);
@@ -1244,12 +1839,16 @@ public final class MobArenaManager {
                     continue;
                 }
 
-                int beforeCount = active.mobs.size();
-                active.mobs.removeIf(m -> m.entity.isRemoved() || m.entity.getHealth() <= 0);
-                int killedNow = Math.max(0, beforeCount - active.mobs.size());
-                if (killedNow > 0) {
-                    grantArenaCoins(player, active, killedNow * (15L + active.level * 5L), "moby");
-                }
+                LevelConfig cfg = levels.get(active.level);
+                double coinMult = cfg != null ? cfg.coinMultiplier : 1.0;
+
+                active.mobs.removeIf(m -> {
+                    if (m.entity.isRemoved() || m.entity.getHealth() <= 0) {
+                        spawnMobCoins(active, m.entity.getPosition(), coinMult);
+                        return true;
+                    }
+                    return false;
+                });
                 updateBossBar(player, active, Math.max(active.mobs.size(), 1));
 
                 Pos targetPos = player.getPosition();
@@ -1266,13 +1865,10 @@ public final class MobArenaManager {
                     if (now < resumeAfter) continue;
 
                     if (sm.preset.role == MobPreset.Role.RANGED_BOW) {
-                        if (dist > 13.0) {
-                            moveTowards(active.instance, mob, mobPos, dx, dz, dist, MOB_MOVE_SPEED_BLOCKS_PER_SEC);
-                        } else if (dist < 6.0) {
-                            moveTowards(active.instance, mob, mobPos, -dx, -dz, dist, MOB_MOVE_SPEED_BLOCKS_PER_SEC * 0.75);
-                        } else {
-                            mob.setVelocity(new Vec(0, !mob.isOnGround() ? -MOB_GRAVITY_PER_TICK : 0, 0));
-                        }
+                        if (dist > 13.0) moveTowards(active.instance, mob, mobPos, dx, dz, dist, MOB_MOVE_SPEED_BLOCKS_PER_SEC);
+                        else if (dist < 6.0) moveTowards(active.instance, mob, mobPos, -dx, -dz, dist, MOB_MOVE_SPEED_BLOCKS_PER_SEC * 0.75);
+                        else mob.setVelocity(new Vec(0, !mob.isOnGround() ? -MOB_GRAVITY_PER_TICK : 0, 0));
+
                         long lastAtk = active.lastAttackMs.getOrDefault(mob.getUuid(), 0L);
                         if (dist <= 16.0 && now - lastAtk >= RANGED_COOLDOWN_MS) {
                             active.lastAttackMs.put(mob.getUuid(), now);
@@ -1284,23 +1880,17 @@ public final class MobArenaManager {
                     } else if (sm.preset.role == MobPreset.Role.FLYING_SWOOP) {
                         double dy = (targetPos.y() + 1.2) - mobPos.y();
                         double len = Math.max(0.001, Math.sqrt(dx * dx + dy * dy + dz * dz));
-                        if (dist > 2.4) {
-                            mob.setVelocity(new Vec((dx / len) * 4.2, (dy / len) * 2.5, (dz / len) * 4.2));
-                        } else {
-                            tryMeleeHit(player, active, sm, now);
-                        }
+                        if (dist > 2.4) mob.setVelocity(new Vec((dx / len) * 4.2, (dy / len) * 2.5, (dz / len) * 4.2));
+                        else tryMeleeHit(player, active, sm, now);
                     } else {
-                        if (dist > 1.7) {
-                            moveTowards(active.instance, mob, mobPos, dx, dz, dist, MOB_MOVE_SPEED_BLOCKS_PER_SEC);
-                        } else {
-                            tryMeleeHit(player, active, sm, now);
-                        }
+                        if (dist > 1.7) moveTowards(active.instance, mob, mobPos, dx, dz, dist, MOB_MOVE_SPEED_BLOCKS_PER_SEC);
+                        else tryMeleeHit(player, active, sm, now);
                     }
                 }
 
                 if (active.waveInProgress && !active.waveSpawning && now >= active.spawnGraceUntilMs && active.mobs.isEmpty()) {
                     active.waveInProgress = false;
-                    grantArenaCoins(player, active, active.currentWave * 45L, "fala " + active.currentWave);
+                    queueCoinDelta(player, active, Math.round(active.currentWave * 45L * coinMult));
                     if (active.currentWave < active.totalWaves) scheduleWave(player, active, active.currentWave + 1);
                     else completeLevelAndReturnToSpawn(player, uuid, active);
                 }
@@ -1324,10 +1914,7 @@ public final class MobArenaManager {
         active.lastAttackMs.put(mob.getUuid(), now);
         active.resumeChaseAfterMs.put(mob.getUuid(), now + POST_HIT_CHASE_DELAY_MS);
         float dmg = (float) sm.damage;
-        if (player.getHealth() - dmg <= 0.0f) {
-            handlePlayerArenaDeath(player, active);
-            return;
-        }
+        if (player.getHealth() - dmg <= 0.0f) { handlePlayerArenaDeath(player, active); return; }
         player.damage(DamageType.MOB_ATTACK, dmg);
         mob.swingMainHand();
     }
@@ -1341,14 +1928,14 @@ public final class MobArenaManager {
 
     private void clearMobs(ActiveArena active) {
         synchronized (active.mobs) {
-            for (SpawnedMob sm : active.mobs) {
-                if (!sm.entity.isRemoved()) sm.entity.remove();
-            }
+            for (SpawnedMob sm : active.mobs) if (!sm.entity.isRemoved()) sm.entity.remove();
             active.mobs.clear();
         }
         active.lastAttackMs.clear();
         active.resumeChaseAfterMs.clear();
     }
+
+    // --- Zapis/odczyt leveli ---
 
     private void saveLevels() {
         try {
@@ -1356,7 +1943,11 @@ public final class MobArenaManager {
             for (var entry : levels.entrySet()) {
                 int lvl = entry.getKey();
                 LevelConfig cfg = entry.getValue();
-                lines.add("LEVEL;" + lvl + ";" + cfg.wavesCount + ";" + cfg.bossLevel);
+                lines.add("LEVEL;" + lvl + ";" + cfg.wavesCount + ";" + cfg.bossLevel + ";" + cfg.coinMultiplier);
+                lines.add("CHEST_COINS;" + lvl + ";" + cfg.chestMinCoins + ";" + cfg.chestMaxCoins);
+                for (RewardEntry r : cfg.rewards) {
+                    lines.add("REWARD;" + lvl + ";" + r.material().key().asString() + ";" + r.amount());
+                }
                 for (var wEntry : cfg.waves.entrySet()) {
                     int waveNum = wEntry.getKey();
                     for (MobEntry me : wEntry.getValue().mobs.values()) {
@@ -1364,7 +1955,9 @@ public final class MobArenaManager {
                     }
                 }
             }
-            Files.write(levelsFile, lines, StandardCharsets.UTF_8);
+            Path tmp = levelsFile.resolveSibling(levelsFile.getFileName() + ".tmp");
+            Files.write(tmp, lines, StandardCharsets.UTF_8);
+            Files.move(tmp, levelsFile, StandardCopyOption.REPLACE_EXISTING, StandardCopyOption.ATOMIC_MOVE);
         } catch (Exception e) {
             e.printStackTrace();
         }
@@ -1381,6 +1974,19 @@ public final class MobArenaManager {
                     LevelConfig cfg = levels.computeIfAbsent(lvl, LevelConfig::new);
                     cfg.wavesCount = Math.max(1, Integer.parseInt(parts[2]));
                     if (parts.length >= 4) cfg.bossLevel = Boolean.parseBoolean(parts[3]);
+                    if (parts.length >= 5) cfg.coinMultiplier = Double.parseDouble(parts[4]);
+                } else if ("CHEST_COINS".equals(parts[0]) && parts.length >= 4) {
+                    int lvl = Integer.parseInt(parts[1]);
+                    LevelConfig cfg = levels.computeIfAbsent(lvl, LevelConfig::new);
+                    cfg.chestMinCoins = Math.max(0L, Long.parseLong(parts[2]));
+                    cfg.chestMaxCoins = Math.max(cfg.chestMinCoins, Long.parseLong(parts[3]));
+                } else if ("REWARD".equals(parts[0]) && parts.length >= 4) {
+                    int lvl = Integer.parseInt(parts[1]);
+                    Material mat = Material.fromKey(parts[2]);
+                    if (mat != null) {
+                        int amt = Math.max(1, Integer.parseInt(parts[3]));
+                        levels.computeIfAbsent(lvl, LevelConfig::new).rewards.add(new RewardEntry(mat, amt));
+                    }
                 } else if ("WAVE_MOB".equals(parts[0]) && parts.length >= 6) {
                     int lvl = Integer.parseInt(parts[1]);
                     int waveNum = Math.max(1, Integer.parseInt(parts[2]));
@@ -1388,8 +1994,7 @@ public final class MobArenaManager {
                     if (preset != null) {
                         int count = Math.max(1, Integer.parseInt(parts[4]));
                         int mobLvl = Math.max(1, Integer.parseInt(parts[5]));
-                        LevelConfig cfg = levels.computeIfAbsent(lvl, LevelConfig::new);
-                        cfg.wave(waveNum).mobs.put(preset.id, new MobEntry(preset, count, mobLvl));
+                        levels.computeIfAbsent(lvl, LevelConfig::new).wave(waveNum).mobs.put(preset.id, new MobEntry(preset, count, mobLvl));
                     }
                 } else if ("MOB".equals(parts[0]) && parts.length >= 4) {
                     int lvl = Integer.parseInt(parts[1]);
@@ -1397,8 +2002,7 @@ public final class MobArenaManager {
                     if (preset != null) {
                         int count = Math.max(1, Integer.parseInt(parts[3]));
                         int mobLvl = parts.length >= 5 ? Math.max(1, Integer.parseInt(parts[4])) : 1;
-                        LevelConfig cfg = levels.computeIfAbsent(lvl, LevelConfig::new);
-                        cfg.wave(1).mobs.put(preset.id, new MobEntry(preset, count, mobLvl));
+                        levels.computeIfAbsent(lvl, LevelConfig::new).wave(1).mobs.put(preset.id, new MobEntry(preset, count, mobLvl));
                     }
                 }
             }
@@ -1410,7 +2014,8 @@ public final class MobArenaManager {
     private void sendLevelsList(Player player) {
         for (var entry : levels.entrySet()) {
             LevelConfig cfg = entry.getValue();
-            player.sendMessage(Component.text("Level " + entry.getKey() + (cfg.bossLevel ? " [BOSS]" : "") + " (" + cfg.wavesCount + " fal)", ACCENT_GOLD));
+            player.sendMessage(Component.text("Level " + entry.getKey() + (cfg.bossLevel ? " [BOSS]" : "")
+                    + " (" + cfg.wavesCount + " fal, x" + cfg.coinMultiplier + ", skrzynia " + cfg.chestMinCoins + "-" + cfg.chestMaxCoins + ")", ACCENT_GOLD));
         }
     }
 
@@ -1434,8 +2039,12 @@ public final class MobArenaManager {
         player.setGameMode(active.previousGameModes.getOrDefault(uuid, GameMode.SURVIVAL));
         spawnWarpManager.teleportToSpawnInstant(player);
         refreshPlayerPermissionsAfterWorldSwitch(player);
+        flushCoinAnimation(uuid);
+        savePlayerProfile(uuid);
         cleanupArena(uuid, player);
     }
+
+    // --- Schematy i instancje ---
 
     private void startArena(Player player, String schematicName, int level, boolean editMode) {
         Path file = resolveSchematicFile(schematicName);
@@ -1565,6 +2174,22 @@ public final class MobArenaManager {
         if (removed == null) return;
         if (removed.waveTask != null) removed.waveTask.cancel();
         if (removed.respawnTask != null) removed.respawnTask.cancel();
+        if (removed.chestTask != null) removed.chestTask.cancel();
+        if (removed.chestPos != null && removed.instance != null) {
+            removed.instance.setBlock(removed.chestPos, Block.AIR);
+        }
+        if (removed.chestBodyDisplay != null && !removed.chestBodyDisplay.isRemoved()) removed.chestBodyDisplay.remove();
+        if (removed.chestLidDisplay != null && !removed.chestLidDisplay.isRemoved()) removed.chestLidDisplay.remove();
+
+        synchronized (removed.coinDrops) {
+            for (CoinDrop d : removed.coinDrops) if (!d.display.isRemoved()) d.display.remove();
+            removed.coinDrops.clear();
+        }
+        synchronized (removed.floatingRewards) {
+            for (FloatingReward fr : removed.floatingRewards) if (!fr.display.isRemoved()) fr.display.remove();
+            removed.floatingRewards.clear();
+        }
+
         if (player != null && player.isOnline()) {
             player.hideBossBar(removed.bossBar);
             showOrderedHud(player, null);
