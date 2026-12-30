@@ -49,9 +49,9 @@ import java.util.UUID;
 public class Main {
 
     private static final String RESOURCE_PACK_URL =
-            "https://github.com/schodzidlo14-cell/chaostxt/releases/download/v2/Txt.Chaos.zip";
+            "https://github.com/schodzidlo14-cell/chaostxt/releases/download/v3/Txt_Chaos_v2.zip";
     private static final String RESOURCE_PACK_SHA1 =
-            "8aa37e6a133a641747b30506b6257f280f56d63d";
+            "494beaa4062ef0e0cbd3fd5a6f1dc9f3b553f57a";
 
     public static void main(String[] args) {
         System.setProperty("minestom.new-socket-write-lock", "true");
