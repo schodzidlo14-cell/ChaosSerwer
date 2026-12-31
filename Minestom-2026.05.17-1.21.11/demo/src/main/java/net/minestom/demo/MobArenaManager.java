@@ -84,6 +84,7 @@ public final class MobArenaManager {
     private static final int PLAYER_XP_BASE_COST = 20;
     // Maksymalne HP gracza; wyświetlane w pasku HP (vanillowe serca są ukryte w resource packu)
     private static final double PLAYER_MAX_HP = 100.0;
+    private static final double MOB_DAMAGE_MULTIPLIER = 2.5;
     private static final long LEAVE_CONFIRM_TIMEOUT_MS = 10_000L;
     private static final long MOB_ATTACK_COOLDOWN_MS = 1_150L;
     private static final long RANGED_COOLDOWN_MS = 2_100L;
@@ -121,6 +122,20 @@ public final class MobArenaManager {
     private static final String COIN_HUD_GLYPH = "\uE001";
     private static final String NEG_LEFT_HUD = "\uF010\uF011\uF012\uF013\uF014";
     private static final String NEG_TO_COIN_SLOT = "\uF020";
+    // Panel HP (po prawej od monet) i przesunięcie do jego slotu na tekst
+    private static final String HP_PANEL_GLYPH = "\uE002";
+    private static final String NEG_TO_HP_SLOT = "\uF022";
+    // Odstęp między blokiem monet (lewy brzeg) a panelem HP (prawy brzeg) i ogon wyrównujący
+    private static final String HUD_GAP_GLYPH = "\uE003\uE004";
+    // Ujemny odstęp przed monetami: przesuwa tylko monety w lewo (w parze z szerszym odstępem)
+    private static final String NEG_COIN_EDGE = "\uF040";
+    // Panel energii pod paskiem monet/HP, po prawej (ta sama prawa krawędź co HP)
+    private static final String ENERGY_PANEL_GLYPH = "\uE007";
+    private static final String ENERGY_GAP_GLYPH = "\uE008\uE009";
+    private static final String HUD_TAIL_GLYPH = "\uE006";
+    // Stała szerokość pól (w znakach 6 px): dzięki temu nic się nie przesuwa przy zmianie liczby
+    private static final int HUD_COUNT_CHARS = 5;
+    private static final int HUD_HP_CHARS = 7;
     private static final String NEG_BACK_DELTA = "\uF021";
 
     private static final String GUI_LOBBY_TITLE = "MobArena • Lobby";
@@ -295,6 +310,8 @@ public final class MobArenaManager {
         boolean chestTriggered = false;
         Pos chestPos = null;
         boolean finishing = false;
+        int chestCoinsToRelease = 0;
+        int voidTicks = 0;
 
         Task waveTask;
         Task respawnTask;
@@ -371,7 +388,7 @@ public final class MobArenaManager {
     private final Map<UUID, Long> leaveConfirmations = new ConcurrentHashMap<>();
     private final Map<UUID, Long> totalCoins = new ConcurrentHashMap<>();
     private final Map<UUID, Integer> playerLevels = new ConcurrentHashMap<>();
-    private final Map<UUID, BossBar> hpBars = new ConcurrentHashMap<>();
+    private final Map<UUID, BossBar> energyBars = new ConcurrentHashMap<>();
     private final Map<UUID, Long> playerXpInLevel = new ConcurrentHashMap<>();
     private final Map<UUID, CoinAnimState> coinAnims = new ConcurrentHashMap<>();
     private final Map<UUID, BossBar> spacerCoinBars = new ConcurrentHashMap<>();
@@ -565,37 +582,64 @@ public final class MobArenaManager {
     }
 
     private void updateHpBar(Player player) {
-        BossBar bar = hpBars.get(player.getUuid());
+        BossBar bar = persistentCoinBars.get(player.getUuid());
         if (bar == null) return;
-        double max = Math.max(1.0, player.getMaxHealth());
-        double hp = Math.max(0.0, player.getHealth());
-        bar.name(Component.text("HP " + (int) Math.ceil(hp) + "/" + (int) max, ACCENT_RED, TextDecoration.BOLD));
-        bar.progress((float) Math.min(1.0, hp / max));
+        bar.name(buildHudComponent(player, totalCoins.getOrDefault(player.getUuid(), 0L)));
     }
 
     private void startHpBarLoop() {
         MinecraftServer.getSchedulerManager().buildTask(() -> {
             for (Player p : MinecraftServer.getConnectionManager().getOnlinePlayers()) {
                 updateHpBar(p);
+                updateEnergyBar(p);
             }
         }).repeat(2, TimeUnit.SERVER_TICK).schedule();
     }
 
     // Licznik monet bez zmiany salda (zmiana nie jest wyświetlana w HUD-zie)
-    private static Component buildCoinHudComponent(long coins) {
-        return Component.text(NEG_LEFT_HUD, NamedTextColor.WHITE).font(HUD_FONT_KEY)
+    private static String padFixed(String s, int width) {
+        StringBuilder sb = new StringBuilder(s);
+        while (sb.length() < width) sb.append('\uE0B0'); // własny pusty glif 6 px, nie spacja
+        return sb.toString();
+    }
+
+    // Lewy brzeg: monety. Prawy brzeg: HP (lustrzany panel). Oba pola mają stałą szerokość.
+    // Panel energii: aktualna/maks po lewej w slocie, piorun po prawej (lustro HP)
+    private static Component buildEnergyComponent(Player player) {
+        double cur = Math.max(0.0, Math.min(EnergySystem.MAX, EnergySystem.INSTANCE.get(player.getUuid())));
+        String text = padFixed(formatCompactCoins((long) Math.ceil(cur)) + "/" + formatCompactCoins((long) EnergySystem.MAX), HUD_HP_CHARS);
+        return Component.text(ENERGY_GAP_GLYPH, NamedTextColor.WHITE).font(HUD_FONT_KEY)
+                .append(Component.text(ENERGY_PANEL_GLYPH, NamedTextColor.WHITE).font(HUD_FONT_KEY))
+                .append(Component.text(NEG_TO_HP_SLOT, NamedTextColor.WHITE).font(HUD_FONT_KEY))
+                .append(Component.text(text, NamedTextColor.WHITE).font(HUD_FONT_KEY))
+                .append(Component.text(HUD_TAIL_GLYPH, NamedTextColor.WHITE).font(HUD_FONT_KEY));
+    }
+
+    private void updateEnergyBar(Player player) {
+        BossBar bar = energyBars.get(player.getUuid());
+        if (bar != null) bar.name(buildEnergyComponent(player));
+    }
+
+    private static Component buildHudComponent(Player player, long coins) {
+        double max = Math.max(1.0, player.getAttributeValue(Attribute.MAX_HEALTH));
+        double hp = Math.max(0.0, Math.min(max, player.getHealth()));
+        String count = padFixed(formatCoinSlots(coins), HUD_COUNT_CHARS);
+        String hpText = padFixed(formatCompactCoins((long) Math.ceil(hp)) + "/" + formatCompactCoins((long) max), HUD_HP_CHARS);
+        return Component.text(NEG_COIN_EDGE, NamedTextColor.WHITE).font(HUD_FONT_KEY)
                 .append(Component.text(COIN_HUD_GLYPH, NamedTextColor.WHITE).font(HUD_FONT_KEY))
                 .append(Component.text(NEG_TO_COIN_SLOT, NamedTextColor.WHITE).font(HUD_FONT_KEY))
-                .append(Component.text(formatCoinSlots(coins), NamedTextColor.WHITE));
+                .append(Component.text(count, NamedTextColor.WHITE).font(HUD_FONT_KEY))
+                .append(Component.text(HUD_GAP_GLYPH, NamedTextColor.WHITE).font(HUD_FONT_KEY))
+                .append(Component.text(HP_PANEL_GLYPH, NamedTextColor.WHITE).font(HUD_FONT_KEY))
+                .append(Component.text(NEG_TO_HP_SLOT, NamedTextColor.WHITE).font(HUD_FONT_KEY))
+                .append(Component.text(hpText, NamedTextColor.WHITE).font(HUD_FONT_KEY))
+                .append(Component.text(HUD_TAIL_GLYPH, NamedTextColor.WHITE).font(HUD_FONT_KEY));
     }
 
     public void registerPlayerHud(Player player) {
         loadPlayerProfile(player.getUuid());
         applyXpBar(player);
         player.getAttribute(Attribute.MAX_HEALTH).setBaseValue(PLAYER_MAX_HP);
-        hpBars.computeIfAbsent(player.getUuid(), id ->
-                BossBar.bossBar(Component.empty(), 1.0f, BossBar.Color.RED, BossBar.Overlay.PROGRESS));
-        updateHpBar(player);
         long balance = totalCoins.getOrDefault(player.getUuid(), 0L);
         CoinAnimState anim = coinAnims.get(player.getUuid());
         long pendingDelta = anim != null ? anim.pendingDelta : 0L;
@@ -605,9 +649,13 @@ public final class MobArenaManager {
         spacer.progress(0.0f);
 
         BossBar bar = persistentCoinBars.computeIfAbsent(player.getUuid(), id ->
-                BossBar.bossBar(buildCoinHudComponent(balance), 1.0f, BossBar.Color.BLUE, BossBar.Overlay.NOTCHED_6));
-        bar.name(buildCoinHudComponent(balance));
+                BossBar.bossBar(buildHudComponent(player, balance), 1.0f, BossBar.Color.BLUE, BossBar.Overlay.NOTCHED_6));
+        bar.name(buildHudComponent(player, balance));
         bar.progress(1.0f);
+
+        BossBar energyBar = energyBars.computeIfAbsent(player.getUuid(), id ->
+                BossBar.bossBar(buildEnergyComponent(player), 1.0f, BossBar.Color.BLUE, BossBar.Overlay.NOTCHED_6));
+        energyBar.name(buildEnergyComponent(player));
 
         ActiveArena active = activeArenas.get(player.getUuid());
         showOrderedHud(player, active);
@@ -623,7 +671,7 @@ public final class MobArenaManager {
             registerPlayerHud(player);
             return;
         }
-        bar.name(buildCoinHudComponent(balance));
+        bar.name(buildHudComponent(player, balance));
         bar.progress(1.0f);
     }
 
@@ -636,18 +684,18 @@ public final class MobArenaManager {
             spacer = spacerCoinBars.get(player.getUuid());
         }
 
-        BossBar hp = hpBars.get(player.getUuid());
-        if (hp != null) player.hideBossBar(hp);
+        BossBar energyBar = energyBars.get(player.getUuid());
         if (spacer != null) player.hideBossBar(spacer);
         if (coinBar != null) player.hideBossBar(coinBar);
+        if (energyBar != null) player.hideBossBar(energyBar);
 
-        if (hp != null) player.showBossBar(hp);
         if (activeOrNull != null && !activeOrNull.editMode) {
             player.showBossBar(activeOrNull.bossBar);
         } else if (spacer != null) {
             player.showBossBar(spacer);
         }
         if (coinBar != null) player.showBossBar(coinBar);
+        if (energyBar != null) player.showBossBar(energyBar);
     }
 
     // --- Monety (ItemDisplay) + animacja +22 / -15 ---
@@ -730,6 +778,19 @@ public final class MobArenaManager {
 
     private void tickCoinDrops(Player player, ActiveArena active) {
         if (active.coinDrops.isEmpty()) return;
+
+        // Monety ze skrzyni lecą do gracza pojedynczo, po jednej na tick
+        if (active.chestCoinsToRelease > 0) {
+            synchronized (active.coinDrops) {
+                for (CoinDrop d : active.coinDrops) {
+                    if (!d.magnet) {
+                        d.magnet = true;
+                        break;
+                    }
+                }
+            }
+            active.chestCoinsToRelease--;
+        }
 
         Pos playerPos = player.getPosition().add(0, 1.0, 0);
         List<CoinDrop> toRemove = new ArrayList<>();
@@ -926,7 +987,9 @@ public final class MobArenaManager {
                     player.playSound(Sound.sound(SoundEvent.BLOCK_CHEST_OPEN, Sound.Source.BLOCK, 1.0f, 1.0f));
                     spawnChestParticles(active.instance, chestPos.add(0.5, 1.1, 0.5));
 
+                    int coinsBefore = active.coinDrops.size();
                     spawnExactChestCoins(active, chestPos.add(0.5, 0, 0.5), exactBudget);
+                    active.chestCoinsToRelease = Math.max(0, active.coinDrops.size() - coinsBefore);
                     launchFloatingChestRewards(active, chestPos);
                     return;
                 }
@@ -1169,8 +1232,8 @@ public final class MobArenaManager {
 
             BossBar spacer = spacerCoinBars.remove(uuid);
             BossBar bar = persistentCoinBars.remove(uuid);
-            BossBar hp = hpBars.remove(uuid);
-            if (hp != null) player.hideBossBar(hp);
+            BossBar eBar = energyBars.remove(uuid);
+            if (eBar != null) player.hideBossBar(eBar);
             if (spacer != null) player.hideBossBar(spacer);
             if (bar != null) player.hideBossBar(bar);
             removeFromParty(uuid);
@@ -1756,6 +1819,10 @@ public final class MobArenaManager {
     }
 
     private double scaledMobDamage(MobPreset preset, int mobLevel) {
+        return baseMobDamage(preset, mobLevel) * MOB_DAMAGE_MULTIPLIER;
+    }
+
+    private double baseMobDamage(MobPreset preset, int mobLevel) {
         return preset.baseDamage + (Math.max(1, mobLevel) - 1) * 1.8;
     }
 
@@ -1784,6 +1851,7 @@ public final class MobArenaManager {
     private void handlePlayerArenaDeath(Player player, ActiveArena active) {
         if (active.respawningPlayer || active.levelCompleted) return;
         active.respawningPlayer = true;
+        EnergySystem.INSTANCE.refill(player.getUuid());
         active.waveInProgress = false;
         active.waveSpawning = false;
         if (active.waveTask != null) active.waveTask.cancel();
@@ -1949,14 +2017,24 @@ public final class MobArenaManager {
                     e.printStackTrace();
                 }
 
-                if (active.levelCompleted || active.respawningPlayer || active.waitingForChest) continue;
-
+                // Spadek poza arenę zawsze wraca gracza na podłogę (także po zakończeniu poziomu)
                 if (player.getPosition().y() < VOID_Y_THRESHOLD) {
-                    List<Pos> pool = active.floorSpawns.isEmpty() ? List.of(active.arenaCenter) : active.floorSpawns;
-                    Pos target = pool.get(ThreadLocalRandom.current().nextInt(pool.size()));
-                    player.setVelocity(Vec.ZERO);
-                    player.teleport(target.add(0, 0.1, 0));
+                    // Chwila na wczytanie chunków (po wejściu na arenę), zanim cofniemy gracza
+                    active.voidTicks++;
+                    if (active.voidTicks >= 20) {
+                        List<Pos> pool = active.floorSpawns.isEmpty() ? List.of(active.arenaCenter) : active.floorSpawns;
+                        Pos target = pool.get(ThreadLocalRandom.current().nextInt(pool.size()));
+                        if (active.instance.getChunkAt(target) != null) {
+                            player.setVelocity(Vec.ZERO);
+                            player.teleport(target.add(0, 0.1, 0));
+                            active.voidTicks = 0;
+                        }
+                    }
+                } else {
+                    active.voidTicks = 0;
                 }
+
+                if (active.levelCompleted || active.respawningPlayer || active.waitingForChest) continue;
                 if (player.isDead() || player.getHealth() <= 0) {
                     handlePlayerArenaDeath(player, active);
                     continue;

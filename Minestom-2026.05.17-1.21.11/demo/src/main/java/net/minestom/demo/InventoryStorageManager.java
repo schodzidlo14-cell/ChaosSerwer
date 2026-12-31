@@ -15,11 +15,15 @@ import java.nio.file.Path;
 import java.time.Duration;
 import java.util.ArrayList;
 import java.util.List;
+import java.util.Set;
 import java.util.UUID;
+import java.util.concurrent.ConcurrentHashMap;
 
 public final class InventoryStorageManager {
 
     private final Path dataDir;
+    // Gracze, których ekwipunek został już wczytany w tej sesji
+    private final Set<UUID> loadedThisSession = ConcurrentHashMap.newKeySet();
 
     public InventoryStorageManager(Path dataDir) {
         this.dataDir = dataDir;
@@ -28,12 +32,18 @@ public final class InventoryStorageManager {
     public void register(GlobalEventHandler events) {
         events.addListener(PlayerSpawnEvent.class, event -> {
             Player player = event.getPlayer();
+            // PlayerSpawnEvent odpala się też przy zmianie instancji (arena <-> spawn).
+            // Ekwipunek wczytujemy tylko przy pierwszym wejściu w sesji, inaczej nadpisywałby itemy z areny.
+            if (!loadedThisSession.add(player.getUuid())) return;
             MinecraftServer.getSchedulerManager().buildTask(() -> loadInventory(player))
                     .delay(Duration.ofMillis(100))
                     .schedule();
         });
 
-        events.addListener(PlayerDisconnectEvent.class, event -> saveInventory(event.getPlayer()));
+        events.addListener(PlayerDisconnectEvent.class, event -> {
+            saveInventory(event.getPlayer());
+            loadedThisSession.remove(event.getPlayer().getUuid());
+        });
     }
 
     public void saveAllOnlinePlayers() {

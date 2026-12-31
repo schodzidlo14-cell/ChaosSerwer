@@ -35,6 +35,7 @@ public final class PvpSystem {
             if (!(targetEntity instanceof LivingEntity target)) {
                 return;
             }
+            EnergySystem.INSTANCE.markAttack(attacker.getUuid());
             if (target instanceof Player targetPlayer && targetPlayer.isDead()) {
                 return;
             }
@@ -42,6 +43,10 @@ public final class PvpSystem {
             long now = System.currentTimeMillis();
             Long prev = lastHitTime.get(attacker.getUuid());
             if (prev != null && (now - prev) < HIT_COOLDOWN_MS) {
+                return;
+            }
+            // Atak kosztuje energię; bez energii nic nie zadaje i nic nie zużywa
+            if (!EnergySystem.INSTANCE.trySpendAttack(attacker.getUuid())) {
                 return;
             }
             lastHitTime.put(attacker.getUuid(), now);

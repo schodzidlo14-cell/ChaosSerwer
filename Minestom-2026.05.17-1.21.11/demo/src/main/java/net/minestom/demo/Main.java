@@ -49,9 +49,9 @@ import java.util.UUID;
 public class Main {
 
     private static final String RESOURCE_PACK_URL =
-            "https://github.com/schodzidlo14-cell/chaostxt/releases/download/v3/Txt_Chaos_v2.zip";
+            "https://github.com/schodzidlo14-cell/chaostxt/releases/download/v4/Txt_Chaos_v4.zip";
     private static final String RESOURCE_PACK_SHA1 =
-            "494beaa4062ef0e0cbd3fd5a6f1dc9f3b553f57a";
+            "f1f899ad9ad3c9f9c44dfd282c376d82c4e2919f";
 
     public static void main(String[] args) {
         System.setProperty("minestom.new-socket-write-lock", "true");
@@ -199,6 +199,7 @@ public class Main {
 
         PvpSystem pvpSystem = new PvpSystem();
         pvpSystem.register(globalEventHandler);
+        EnergySystem.INSTANCE.start();
 
         Instance firstInstance = playerInit.getMainInstance();
         if (firstInstance == null) {
