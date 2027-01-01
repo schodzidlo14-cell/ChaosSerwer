@@ -51,7 +51,7 @@ public class Main {
     private static final String RESOURCE_PACK_URL =
             "https://github.com/schodzidlo14-cell/chaostxt/releases/download/v4/Txt_Chaos_v4.zip";
     private static final String RESOURCE_PACK_SHA1 =
-            "f1f899ad9ad3c9f9c44dfd282c376d82c4e2919f";
+            "c70af9095a5202de5287a1eeade85ae8906cbc53";
 
     public static void main(String[] args) {
         System.setProperty("minestom.new-socket-write-lock", "true");
